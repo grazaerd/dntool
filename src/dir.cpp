@@ -11,26 +11,25 @@ Directory::Directory() {
 std::string Directory::get_folder() {
     if (SUCCEEDED(m_result)) {
         m_dialog->SetOptions(FOS_PICKFOLDERS);
-        
-        m_result = m_dialog->Show(nullptr);
 
-        if (SUCCEEDED(m_result)) {
-            m_result = m_dialog->GetResult(&m_item);
-            
-            if (SUCCEEDED(m_result)) {
-                m_result = m_item->GetDisplayName(SIGDN_FILESYSPATH, &m_path);
-                
-                if (SUCCEEDED(m_result)) {
+        HRESULT hr = m_dialog->Show(nullptr);
+
+        if (SUCCEEDED(hr)) {
+            hr = m_dialog->GetResult(&m_item);
+
+            if (SUCCEEDED(hr)) {
+                hr = m_item->GetDisplayName(SIGDN_FILESYSPATH, &m_path);
+
+                if (SUCCEEDED(hr)) {
                     m_ret_path = UTIL::wide_to_utf8(m_path);
                     CoTaskMemFree(m_path);
                 }
-                
-                m_item->Release();
-                
-            }
 
+                m_item->Release();
+            }
         }
     }
+
     return m_ret_path;
 }
 
@@ -38,24 +37,23 @@ std::string Directory::get_file() {
     if (SUCCEEDED(m_result)) {
         m_dialog->SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
         
-        m_result = m_dialog->Show(nullptr);
+        HRESULT hr = m_dialog->Show(nullptr);
 
-        if (SUCCEEDED(m_result)) {
-            m_result = m_dialog->GetResult(&m_item);
-            
-            if (SUCCEEDED(m_result)) {
-                m_result = m_item->GetDisplayName(SIGDN_FILESYSPATH, &m_path);
-                
-                if (SUCCEEDED(m_result)) {
+        if (SUCCEEDED(hr)) {
+            hr = m_dialog->GetResult(&m_item);
+
+            if (SUCCEEDED(hr)) {
+                hr = m_item->GetDisplayName(SIGDN_FILESYSPATH, &m_path);
+
+                if (SUCCEEDED(hr)) {
                     m_ret_path = UTIL::wide_to_utf8(m_path);
                     CoTaskMemFree(m_path);
                 }
-                
-                m_item->Release();
-                
-            }
 
+                m_item->Release();
+            }
         }
     }
+
     return m_ret_path;
 }
