@@ -143,18 +143,18 @@ if (buffer[0] != 0) {
         const std::filesystem::path pt = buffer;
 
         std::ofstream outstream(
-            "00Resource",
+            "00Resource.pak",
             std::ios::binary | std::ios::trunc
         );
 
         if (!outstream)
             return;
 
-        libdeflate_compressor* compressor =
-            libdeflate_alloc_compressor(12);
+        libdeflate_compressor* compressor = libdeflate_alloc_compressor(12);
 
-        if (!compressor)
+        if (!compressor) {
             return;
+        }
 
         for (const auto& dir_entry : std::filesystem::recursive_directory_iterator(pt)) {
 

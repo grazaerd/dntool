@@ -1,6 +1,7 @@
 #ifndef COMPRESS_HPP
 #define COMPRESS_HPP
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -14,6 +15,7 @@ public:
     bool work(unsigned char** out, uint64_t* outsz,  file_in& path) ;
     
 private:
+    std::array<uint64_t, 256> buffer;
     libdeflate_compressor* compressor;
     std::vector<unsigned char*> compressedfile {};
     uint64_t zlib_bound;

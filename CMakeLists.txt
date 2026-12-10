@@ -21,6 +21,8 @@ add_subdirectory(${libdeflate})
 
 target_include_directories(dntools PRIVATE ${imwindow})
 target_include_directories(dntools PRIVATE ${libdeflate})
+target_include_directories(dntools PRIVATE ${CMAKE_SOURCE_DIR}/src/pak)
+target_include_directories(dntools PRIVATE ${CMAKE_SOURCE_DIR}/src/util)
 
 target_link_libraries(dntools PRIVATE ImWindow)
 target_link_libraries(dntools PRIVATE d3d11)

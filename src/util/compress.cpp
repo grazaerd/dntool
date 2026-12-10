@@ -1,11 +1,13 @@
 
-#include "../pak/pak_struct.hpp"
+#include "pak_struct.hpp"
 
 #include "libdeflate.h"
 #include "compress.hpp"
 #include "file_input.hpp"
+#include <algorithm>
 
 compress::compress(int compress_level) {
+    compress_level = std::clamp(compress_level, -1, 12);
     compressor = libdeflate_alloc_compressor(compress_level);
 }
 
