@@ -1,0 +1,6 @@
+// Application icon embedded into dntools.exe and dntools-cli.exe (resource id 1, also loaded
+// by EasyWindowWin32 as the window/taskbar icon). The .ico was extracted from the Dragon Nest
+// launcher (dnlauncher) and is compiled by CMake's RC tool (windres) on every build.
+#include <windows.h>
+
+1 ICON "app.ico"
