@@ -3,6 +3,7 @@
 #define __IM_WINDOW_MANAGER_H__
 
 #include "../ImwConfig.h"
+#include <functional>
 #include "ImwWindow.h"
 #include "ImwMenu.h"
 #include "ImwPlatformWindow.h"
@@ -125,6 +126,8 @@ namespace ImWindow
 
 		void								SetMainTitle(const char* pTitle);
 		const char*							GetMainTitle() const;
+		// Optional hook invoked right before a main-window close request is queued (persist state).
+		void								SetMainWindowCloseCallback(std::function<void()> callback);
 
 		void								Dock(ImwWindow* pWindow, EDockOrientation eOrientation = E_DOCK_ORIENTATION_CENTER, float fRatio = 0.5f, ImwPlatformWindow* pToPlatformWindow = NULL);
 		void								DockTo(ImwWindow* pWindow, EDockOrientation eOrientation = E_DOCK_ORIENTATION_CENTER, float fRatio = 0.5f, ImwContainer* pContainer = NULL, int iPosition = -1);
@@ -227,6 +230,7 @@ namespace ImWindow
 		bool								m_bSelfManagedTitleBar;
 		ClassNameFunctions					m_oClassNameFunctions;
 		char*								m_pMainTitle;
+		std::function<void()>				m_oMainWindowCloseCallback;
 		ImGuiContext*						m_pImGuiContext;
 		ImwPlatformWindow*					m_pMainPlatformWindow;
 		ImwPlatformWindowVector				m_lPlatformWindows;

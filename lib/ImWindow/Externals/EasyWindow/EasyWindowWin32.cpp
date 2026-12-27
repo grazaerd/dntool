@@ -38,6 +38,12 @@ public:
 			wc.hCursor = LoadCursor(NULL, IDC_ARROW);
 			wc.hbrBackground = (HBRUSH)COLOR_WINDOW;
 			wc.lpszClassName = c_pClassName;
+			// Application icon embedded by resources/app.rc (resource id 1); falls back to the
+			// stock icon for test executables that do not link the resource.
+			HICON hIconBig = (HICON)LoadImage(wc.hInstance, MAKEINTRESOURCE(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+			HICON hIconSmall = (HICON)LoadImage(wc.hInstance, MAKEINTRESOURCE(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+			wc.hIcon = hIconBig != NULL ? hIconBig : LoadIcon(NULL, IDI_APPLICATION);
+			wc.hIconSm = hIconSmall != NULL ? hIconSmall : (HICON)LoadIcon(NULL, IDI_APPLICATION);
 			RegisterClassEx(&wc);
 
 			for (int i = 0; i < c_iMaxKeys; ++i)
@@ -541,6 +547,8 @@ protected:
 				{
 					RECT oRect;
 					GetWindowRect(pThis->m_pHandle, &oRect);
+					const LONG iAnchorRight = oRect.right;
+					const LONG iAnchorBottom = oRect.bottom;
 					switch (pThis->m_iSizingMode)
 					{
 					case HTLEFT:
@@ -572,7 +580,34 @@ protected:
 						oRect.bottom = oCursorPos.y;
 						break;
 					}
-					SetWindowPos(pThis->m_pHandle, NULL, oRect.left, oRect.top, oRect.right - oRect.left, oRect.bottom - oRect.top, 0); //might be this
+					// Clamp to a minimum size while keeping the edge opposite to the one being
+					// dragged anchored. Without this, dragging the left/top edge past the minimum
+					// width lets Windows clamp the size itself and the fixed right/bottom edge
+					// slides along with the cursor, which makes the whole window "move" instead of
+					// stopping at the minimum size.
+					const LONG c_iMinWidth = 480;
+					const LONG c_iMinHeight = 320;
+					if (pThis->m_iSizingMode == HTLEFT || pThis->m_iSizingMode == HTTOPLEFT || pThis->m_iSizingMode == HTBOTTOMLEFT)
+					{
+						if (oRect.right - oRect.left < c_iMinWidth)
+							oRect.left = iAnchorRight - c_iMinWidth;
+					}
+					else if (pThis->m_iSizingMode == HTRIGHT || pThis->m_iSizingMode == HTTOPRIGHT || pThis->m_iSizingMode == HTBOTTOMRIGHT)
+					{
+						if (oRect.right - oRect.left < c_iMinWidth)
+							oRect.right = oRect.left + c_iMinWidth;
+					}
+					if (pThis->m_iSizingMode == HTTOP || pThis->m_iSizingMode == HTTOPLEFT || pThis->m_iSizingMode == HTTOPRIGHT)
+					{
+						if (oRect.bottom - oRect.top < c_iMinHeight)
+							oRect.top = iAnchorBottom - c_iMinHeight;
+					}
+					else if (pThis->m_iSizingMode == HTBOTTOM || pThis->m_iSizingMode == HTBOTTOMLEFT || pThis->m_iSizingMode == HTBOTTOMRIGHT)
+					{
+						if (oRect.bottom - oRect.top < c_iMinHeight)
+							oRect.bottom = oRect.top + c_iMinHeight;
+					}
+					SetWindowPos(pThis->m_pHandle, NULL, oRect.left, oRect.top, oRect.right - oRect.left, oRect.bottom - oRect.top, SWP_NOZORDER | SWP_NOACTIVATE);
 				}
 				else
 				{

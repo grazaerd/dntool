@@ -503,7 +503,7 @@ namespace ImWindow
 		m_oLastPosition = oPos;
 		m_oLastSize = oSize;
 
-		const int iSeparatorSize = 5;
+		const int iSeparatorSize = 9;
 
 		if (IsSplit())
 		{
@@ -526,6 +526,22 @@ namespace ImWindow
 					ImGui::Button("##Dragger", oSeparatorRect.GetSize());
 				else
 					ImGui::InvisibleButton("##Dragger", oSeparatorRect.GetSize());
+
+				// Visible splitter: full-width hairline + centered grip pill; highlighted on hover/drag.
+				{
+					const ImVec2 sMin = ImGui::GetItemRectMin();
+					const ImVec2 sMax = ImGui::GetItemRectMax();
+					const bool hot = ImGui::IsItemHovered() || m_bIsDrag;
+					const float cy = (sMin.y + sMax.y) * 0.5f;
+					const float cx = (sMin.x + sMax.x) * 0.5f;
+					const ImU32 lineCol = m_bIsDrag ? IM_COL32(0x9f, 0xd0, 0xff, 255)
+						: (hot ? IM_COL32(0x5b, 0x9b, 0xd5, 255) : IM_COL32(0x66, 0x66, 0x66, 255));
+					const ImU32 gripCol = m_bIsDrag ? IM_COL32(0x9f, 0xd0, 0xff, 255)
+						: (hot ? IM_COL32(0x5b, 0x9b, 0xd5, 255) : IM_COL32(0x9a, 0x9a, 0x9a, 255));
+					pDrawList->AddLine(ImVec2(sMin.x, cy), ImVec2(sMax.x, cy), lineCol, hot ? 2.0f : 1.5f);
+					const float gw = 44.0f;
+					pDrawList->AddRectFilled(ImVec2(cx - gw * 0.5f, cy - 1.5f), ImVec2(cx + gw * 0.5f, cy + 1.5f), gripCol, 1.5f);
+				}
 
 				if (ImGui::IsItemHovered() || m_bIsDrag)
 				{
@@ -573,6 +589,22 @@ namespace ImWindow
 					ImGui::Button("##Dragger", oSeparatorRect.GetSize());
 				else
 					ImGui::InvisibleButton("##Dragger", oSeparatorRect.GetSize());
+
+				// Visible splitter: full-height hairline + centered grip pill; highlighted on hover/drag.
+				{
+					const ImVec2 sMin = ImGui::GetItemRectMin();
+					const ImVec2 sMax = ImGui::GetItemRectMax();
+					const bool hot = ImGui::IsItemHovered() || m_bIsDrag;
+					const float cx = (sMin.x + sMax.x) * 0.5f;
+					const float cy = (sMin.y + sMax.y) * 0.5f;
+					const ImU32 lineCol = m_bIsDrag ? IM_COL32(0x9f, 0xd0, 0xff, 255)
+						: (hot ? IM_COL32(0x5b, 0x9b, 0xd5, 255) : IM_COL32(0x66, 0x66, 0x66, 255));
+					const ImU32 gripCol = m_bIsDrag ? IM_COL32(0x9f, 0xd0, 0xff, 255)
+						: (hot ? IM_COL32(0x5b, 0x9b, 0xd5, 255) : IM_COL32(0x9a, 0x9a, 0x9a, 255));
+					pDrawList->AddLine(ImVec2(cx, sMin.y), ImVec2(cx, sMax.y), lineCol, hot ? 2.0f : 1.5f);
+					const float gh = 44.0f;
+					pDrawList->AddRectFilled(ImVec2(cx - 1.5f, cy - gh * 0.5f), ImVec2(cx + 1.5f, cy + gh * 0.5f), gripCol, 1.5f);
+				}
 
 				if (ImGui::IsItemHovered() || m_bIsDrag)
 				{

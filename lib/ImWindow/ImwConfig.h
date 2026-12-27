@@ -45,4 +45,9 @@
 #include "Externals/imgui/imgui.h"
 #include "Externals/imgui/imgui_internal.h"
 
+// --- application font hook (see research/IMWINDOW_GUIDE.md "Fonts") ---
+// ImWindow::Init() calls this before creating the main platform window / DX11 font texture.
+namespace dntui { void install_fonts_before_init(ImGuiIO& io); }
+#define IMW_CUSTOM_FONTS(io) ::dntui::install_fonts_before_init(io)
+
 #endif // __IM_CONFIG_H__

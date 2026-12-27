@@ -401,3 +401,7 @@ build
 build2
 __cmake_systeminformation
 .zed
+
+# dntools build outputs
+build-release/
+*.exe

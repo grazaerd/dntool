@@ -103,10 +103,14 @@ namespace ImWindow
 
 		io.IniFilename = NULL;
 
-		// Add default font
+		// Add default font (or application fonts through the optional IMW_CUSTOM_FONTS hook)
 		if (io.Fonts->Fonts.size() == 0)
 		{
+#ifdef IMW_CUSTOM_FONTS
+			IMW_CUSTOM_FONTS(io);
+#else
 			io.Fonts->AddFontDefault();
+#endif
 			io.Fonts->Build();
 		}
 
@@ -1641,20 +1645,24 @@ void ImwWindowManager::AddStatusBar(ImwStatusBar* pStatusBar)
 		}
 	}
 
+	void ImwWindowManager::SetMainWindowCloseCallback(std::function<void()> callback)
+	{
+		m_oMainWindowCloseCallback = std::move(callback);
+	}
+
 	void ImwWindowManager::OnClosePlatformWindow(ImwPlatformWindow* pWindow)
 	{
-		if (NULL != pWindow && !pWindow->m_pContainer->HasUnclosableWindow())
-		{
-			if (pWindow->GetType() == E_PLATFORM_WINDOW_TYPE_MAIN)
-			{
-				for (ImVector<ImwPlatformWindow*>::iterator it = m_lPlatformWindows.begin(); it != m_lPlatformWindows.end(); ++it)
-				{
-					if ((*it)->m_pContainer->HasUnclosableWindow())
-						return;
-				}
-			}
-			m_lPlatformWindowActions.push_back(new PlatformWindowAction(pWindow, E_PLATFORM_WINDOW_ACTION_DESTROY));
-		}
+		if (NULL == pWindow)
+			return;
+		const bool isMain = (pWindow->GetType() == E_PLATFORM_WINDOW_TYPE_MAIN);
+		// Closing the main platform window always exits the application, even when the docked
+		// panels are marked non-closable (DNTool marks Files/Viewer/Logs so; close = quit).
+		if (!isMain && pWindow->m_pContainer->HasUnclosableWindow())
+			return;
+		// Give the application a chance to save state while the window/containers are still alive.
+		if (isMain && m_oMainWindowCloseCallback)
+			m_oMainWindowCloseCallback();
+		m_lPlatformWindowActions.push_back(new PlatformWindowAction(pWindow, E_PLATFORM_WINDOW_ACTION_DESTROY));
 	}
 
 	void ImwWindowManager::DrawWindowArea( ImwPlatformWindow* pWindow, const ImVec2& oPos, const ImVec2& oSize, const ImColor& oColor )
