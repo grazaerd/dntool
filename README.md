@@ -7,6 +7,10 @@ Dragon Nest `.pak` archives (including EwAF256-encrypted entries and libdeflate 
 exports DNT tables, displays DDS textures, and renders MSH/SKN models, ANI animations, ACT action scripts,
 PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
 
+| Playable ACT viewer | PAK browser, filtering and file preview |
+|---|---|
+| ![Playable ACT viewer](media/act.gif) | ![PAK browser and file preview](media/demo.gif) |
+
 ## Features
 
 - **PAK archives**
@@ -178,6 +182,8 @@ for overrides) and skip fixture-dependent checks when those files are not presen
 | `src/audio/` | OGG, MP3 and WAV decoders, software mixer, ACT audio scheduler, vendored decoder headers |
 | `src/ui/` | ImWindow/ImGui application, workspace index, panels, grid, text and log views, persistence |
 | `lib/` | Vendored ImWindow, Dear ImGui and libdeflate sources |
+| `resources/` | Application icon resource (`app.rc`, `app.ico`) |
+| `media/` | README demo GIFs |
 | `test/` | Standalone test sources and scripts |
 | `research/` | Verification results, build and ImWindow notes, document index |
 | `build-release/` | Generated build tree and executables |
