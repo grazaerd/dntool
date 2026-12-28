@@ -19,6 +19,9 @@ struct ID3D11InputLayout;
 struct ID3D11Buffer;
 struct ID3D11RasterizerState;
 struct ID3D11BlendState;
+struct IDCompositionDevice;
+struct IDCompositionTarget;
+struct IDCompositionVisual;
 
 namespace ImWindow
 {
@@ -35,9 +38,36 @@ namespace ImWindow
 		virtual void						RenderDrawLists(ImDrawData* pDrawData);
 
 		virtual void						OnClientSize(int iClientWidth, int iClientHeight);
+		virtual void						OnBeforeClientSize(int iClientWidth, int iClientHeight);
+		virtual bool						UseCompositionSwapChain() const { return m_eType != E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW; }
+
+		bool								CreateSwapChain();
+		bool								CreateRenderTargetView();
+		void								ResizeSwapChain(int iWidth, int iHeight);
+		void								UpdateCompositionClip(int iWidth, int iHeight, bool bWaitForCompositor);
+		void								WaitForCompositorClock();
 
 		IDXGISwapChain*						m_pDXGISwapChain;
 		ID3D11RenderTargetView*				m_pDX11RenderTargetView;
+
+		// Composition swap chain path (no-flicker live resize, see noflicker_directx_window)
+		bool								m_bCompositionSwapChain;
+		bool								m_bSynchronousResizePresent;
+		bool								m_bHasRenderedOnce;
+		bool								m_bInBeforeResize;
+		bool								m_bClipDirty;
+		bool								m_bPendingDeferredResize;
+		int									m_iPendingWidth;
+		int									m_iPendingHeight;
+		int									m_iSwapChainWidth;
+		int									m_iSwapChainHeight;
+		int									m_iClientWidth;
+		int									m_iClientHeight;
+		int									m_iClipWidth;
+		int									m_iClipHeight;
+		IDCompositionDevice*				m_pDCompDevice;
+		IDCompositionTarget*				m_pDCompTarget;
+		IDCompositionVisual*				m_pDCompVisual;
 
 		ID3D11Buffer*						m_pDX11VertexBuffer;
 		int									m_iVertexBufferSize;

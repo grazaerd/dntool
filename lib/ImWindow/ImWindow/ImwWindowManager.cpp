@@ -80,6 +80,7 @@ namespace ImWindow
 		m_bHasWantCaptureKeyboard = false;
 		m_bHasWantCaptureMouse = false;
 		m_bHasWantTextInput = false;
+		m_bSynchronousFrame = false;
 	}
 
 	ImwWindowManager::~ImwWindowManager()
@@ -141,6 +142,7 @@ namespace ImWindow
 		}
 		else
 		{
+			m_bSynchronousFrame = false;
 			PreUpdate();
 			if (m_pMainPlatformWindow != NULL)
 			{
@@ -1028,6 +1030,12 @@ namespace ImWindow
 			return;
 
 		pWindow->m_bNeedRender = false;
+		if (pWindow->m_bPaintedSynchronously)
+		{
+			// The resize fast path already painted and presented this window with the new size.
+			pWindow->m_bPaintedSynchronously = false;
+			return;
+		}
 		if (pWindow->m_eType == E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW && (NULL == m_pDraggedWindow || m_bDragOnTab || m_pDragBestContainer != NULL))
 			return;
 

@@ -31,7 +31,7 @@
 //     src/viewers/act_library.cpp src/viewers/mesh_renderer.cpp src/viewers/dds.cpp \
 //     src/viewers/msh.cpp src/viewers/skn.cpp src/viewers/ani.cpp src/viewers/skeleton.cpp \
 //     src/viewers/material.cpp src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp \
-//     src/pak/zlib_codec.cpp build-release/lib/libdeflate/libdeflate.a \
+//     src/pak/zlib_codec.cpp src/pak/shader_pack.cpp build-release/lib/libdeflate/libdeflate.a \
 //     -ld3d11 -ldxgi -ld3dcompiler -luuid -o test/fx_test.exe
 //
 // Assets: client PAKs from L:\DragonNest (override with DN_PAK_DIR) like mesh_renderer_test.
@@ -1451,7 +1451,11 @@ void test_render(ID3D11Device* dev, ID3D11DeviceContext* ctx, const AssetStore& 
     const TextureProvider tex_provider = make_tex_provider(store, kThorDir);
 
     MeshRenderer mr;
+    mr.set_shader_pack_provider([&store](const std::string&) -> std::vector<std::uint8_t> {
+        return store.find_asset_bytes("dnshaders2.dat", "");
+    });
     check(mr.init(dev, ctx), "render: MeshRenderer::init (" + mr.last_error() + ")");
+    check(mr.using_game_fx_shaders(), "render: game SHD1 FX shaders active (dnshaders2.dat)");
     check(mr.resize(320, 320), "render: resize 320x320 (" + mr.last_error() + ")");
     mr.set_show_grid(false);
     mr.set_background(bg[0], bg[1], bg[2]);
@@ -1570,6 +1574,17 @@ void test_render(ID3D11Device* dev, ID3D11DeviceContext* ctx, const AssetStore& 
     }
     std::printf("  bump-containing frames in 0..320: %d (rendered=%s)\n", bump_frames, bump_rendered ? "yes" : "no");
     check(bump_frames > 0 && bump_rendered, "render: bump-refraction particles exercised (fps_particle_bump pass)");
+
+    // --- Same-size deterministic re-render at frame 20 -------------------------------------------
+    fx.set_time(20.0f, tf.frame_count);
+    mr.set_frame(20.0f);
+    mr.render(cam);
+    {
+        Shot again = grab("frame20 again");
+        const int d = count_diff(again, saved_fx20, 2);
+        std::printf("  frame20 immediate re-render diff=%d\n", d);
+        check(d <= 8, "render: immediate same-frame re-render matches");
+    }
 
     // --- Wireframe / grid state must not affect the FX pass (always solid, depth-tested) ----------
     fx.set_time(20.0f, tf.frame_count);

@@ -1,4 +1,5 @@
 #include "audio/audio_player.hpp"
+#include "ui/precise_sleep.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -176,7 +177,7 @@ public:
         api_->reset(hwo_);
         for (int i = 0; i < kBuffers; ++i) {
             if (!inflight_[i]) continue;
-            for (int spin = 0; spin < 100 && !(hdr_[i].dwFlags & WHDR_DONE); ++spin) Sleep(1);
+            for (int spin = 0; spin < 100 && !(hdr_[i].dwFlags & WHDR_DONE); ++spin) dntui::precise_sleep(0.001);
             inflight_[i] = false;
         }
         next_ = 0;
@@ -188,7 +189,7 @@ public:
             api_->reset(hwo_);
             for (int i = 0; i < kBuffers; ++i) {
                 if (!prepared_[i]) continue;
-                for (int spin = 0; spin < 200 && !(hdr_[i].dwFlags & WHDR_DONE); ++spin) Sleep(1);
+                for (int spin = 0; spin < 200 && !(hdr_[i].dwFlags & WHDR_DONE); ++spin) dntui::precise_sleep(0.001);
                 api_->unprepare(hwo_, &hdr_[i], sizeof(WAVEHDR));
                 prepared_[i] = false;
                 inflight_[i] = false;

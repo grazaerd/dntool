@@ -425,7 +425,9 @@ public:
 		E_FLAG_OWN_DC							= (1 << 0),
 		E_FLAG_ACCEPT_FILES_DROP				= (1 << 1),
 		E_FLAG_CATCH_ALT_KEY					= (1 << 2),
-		E_FLAG_ALWAYS_CAPTURE_MOUSE_ON_CLICK	= (1 << 3)
+		E_FLAG_ALWAYS_CAPTURE_MOUSE_ON_CLICK	= (1 << 3),
+		// WS_EX_NOREDIRECTIONBITMAP at window creation (DirectComposition presentation).
+		E_FLAG_NO_REDIRECTION_BITMAP			= (1 << 4)
 	};
 	typedef int EWindowFlags;
 
@@ -533,6 +535,9 @@ public:
 
 	/* int Width, int Height */
 	CallbackTwoArg<int, int, void>		OnSize;
+	/* int NewClientWidth, int NewClientHeight: called from WM_NCCALCSIZE before the window
+	   adopts the new client rect (used to resize and present the new frame first) */
+	CallbackTwoArg<int, int, void>		OnNcCalcSize;
 	/* int PosX, int PosY */
 	CallbackTwoArg<int, int, void>		OnMove;
 	Callback<void>						OnMaximize;

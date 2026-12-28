@@ -14,12 +14,12 @@ clang++ -std=c++20 -O2 -ffunction-sections -fdata-sections ^
   -I "%ROOT%\lib\ImWindow" -I "%ROOT%\lib\ImWindow\Externals\imgui" -I "%ROOT%\src" ^
   "%ROOT%\test\ui_smoke.cpp" ^
   "%ROOT%\src\ui\theme.cpp" "%ROOT%\src\ui\text_view.cpp" "%ROOT%\src\ui\dnt_grid.cpp" ^
-  "%ROOT%\src\ui\log_view.cpp" "%ROOT%\src\ui\platform_win32.cpp" ^
+  "%ROOT%\src\ui\log_view.cpp" "%ROOT%\src\ui\platform_win32.cpp" "%ROOT%\src\ui\precise_sleep.cpp" ^
   "%ROOT%\lib\ImWindow\Externals\imgui\imgui.cpp" ^
   "%ROOT%\lib\ImWindow\Externals\imgui\imgui_draw.cpp" ^
   "%ROOT%\lib\ImWindow\Externals\imgui\imgui_tables.cpp" ^
   "%ROOT%\lib\ImWindow\Externals\imgui\imgui_widgets.cpp" ^
-  -Wl,--gc-sections -o "%OUT%\ui_smoke.exe"
+  -lwinmm -Wl,--gc-sections -o "%OUT%\ui_smoke.exe"
 if errorlevel 1 exit /b 1
 "%OUT%\ui_smoke.exe"
 exit /b %errorlevel%

@@ -14,6 +14,8 @@
 #include <d3dcommon.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
+#include <dxgi1_2.h>
 
 using namespace ImWindow;
 
@@ -22,6 +24,7 @@ ImwWindowManagerDX11::ImwWindowManagerDX11(bool bCustomFrame)
 	, m_pDXGIFactory( NULL )
 	, m_pDX11Device( NULL )
 	, m_pDX11DeviceContext( NULL )
+	, m_pIntelOutput( NULL )
 {
 }
 
@@ -31,7 +34,7 @@ ImwWindowManagerDX11::~ImwWindowManagerDX11()
 
 bool ImwWindowManagerDX11::InternalInit()
 {
-	HRESULT iResult = CreateDXGIFactory( __uuidof( IDXGIFactory ), (void**)&m_pDXGIFactory );
+	HRESULT iResult = CreateDXGIFactory1( __uuidof( IDXGIFactory2 ), (void**)&m_pDXGIFactory );
 	if( FAILED( iResult ) )
 	{
 		char pErrorMessage[1024];
@@ -40,14 +43,41 @@ bool ImwWindowManagerDX11::InternalInit()
 		return false;
 	}
 
+	// Look for an Intel adapter output (iGPU VBlank sync workaround, see SyncIntelOutput).
+	{
+		IDXGIAdapter* pAdapter = NULL;
+		for( UINT i = 0; m_pDXGIFactory->EnumAdapters( i, &pAdapter ) != DXGI_ERROR_NOT_FOUND; ++i )
+		{
+			DXGI_ADAPTER_DESC oDesc;
+			ZeroMemory( &oDesc, sizeof( oDesc ) );
+			const bool bIntel = SUCCEEDED( pAdapter->GetDesc( &oDesc ) ) && oDesc.VendorId == 0x8086;
+			if( bIntel )
+			{
+				IDXGIOutput* pOutput = NULL;
+				if( SUCCEEDED( pAdapter->EnumOutputs( 0, &pOutput ) ) )
+				{
+					m_pIntelOutput = pOutput;
+				}
+				pAdapter->Release();
+				if( m_pIntelOutput != NULL )
+					break;
+			}
+			else
+			{
+				pAdapter->Release();
+			}
+			pAdapter = NULL;
+		}
+	}
+
+	UINT iCreateFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+#ifdef _DEBUG
+	iCreateFlags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
 	iResult = D3D11CreateDevice( NULL,
 		D3D_DRIVER_TYPE_HARDWARE,
 		NULL,
-#ifdef _DEBUG
-		D3D11_CREATE_DEVICE_DEBUG,
-#else
-		NULL,
-#endif
+		iCreateFlags,
 		NULL,
 		NULL,
 		D3D11_SDK_VERSION,
@@ -68,9 +98,18 @@ bool ImwWindowManagerDX11::InternalInit()
 
 void ImwWindowManagerDX11::InternalDestroy()
 {
+	ImwSafeRelease( m_pIntelOutput );
 	ImwSafeRelease( m_pDXGIFactory );
 	ImwSafeRelease( m_pDX11Device );
 	ImwSafeRelease( m_pDX11DeviceContext );
+}
+
+void ImwWindowManagerDX11::SyncIntelOutput() const
+{
+	if( m_pIntelOutput != NULL )
+	{
+		m_pIntelOutput->WaitForVBlank();
+	}
 }
 
 ImwPlatformWindow* ImwWindowManagerDX11::CreatePlatformWindow(EPlatformWindowType eType, ImwPlatformWindow* pParent)

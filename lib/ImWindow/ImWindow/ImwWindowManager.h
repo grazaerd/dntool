@@ -117,6 +117,9 @@ namespace ImWindow
 		bool								Run(bool bRender);
 		void								Destroy();
 		bool								IsExiting() const;
+		// True when a platform window painted+presented synchronously at a new size during this
+		// iteration (WM_NCCALCSIZE fast path); the main loop can skip its frame pacing sleep.
+		bool								WasResizedSynchronously() const { return m_bSynchronousFrame; }
 
 		ImGuiContext*						GetContext() const;
 		ImwPlatformWindow*					GetMainPlatformWindow() const;
@@ -266,6 +269,7 @@ namespace ImWindow
 		bool								m_bHasWantCaptureKeyboard;
 		bool								m_bHasWantCaptureMouse;
 		bool								m_bHasWantTextInput;
+		bool								m_bSynchronousFrame;
 
 		// Static
 	public:

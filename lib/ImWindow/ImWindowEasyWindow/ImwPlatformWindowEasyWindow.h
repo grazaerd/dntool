@@ -19,6 +19,7 @@ namespace ImWindow
 
 		virtual ImVec2						GetPosition() const;
 		virtual ImVec2						GetSize() const;
+		virtual void*						GetWindowHandle() const;
 		virtual bool						IsWindowMaximized() const;
 		virtual bool						IsWindowMinimized() const;
 
@@ -34,9 +35,14 @@ namespace ImWindow
 		virtual void						OnOverlay();
 		virtual void						RenderDrawLists(ImDrawData* pDrawData) = 0;
 		virtual void						OnClientSize(int iClientWidth, int iClientHeight) = 0;
+		// Called from WM_NCCALCSIZE before the window adopts the new client size.
+		virtual void						OnBeforeClientSize(int iClientWidth, int iClientHeight) {}
+		// Non-drag-preview DX11 windows present via DirectComposition (no redirection surface).
+		virtual bool						UseCompositionSwapChain() const { return false; }
 
 		bool								OnClose(const EasyWindow* pWindow);
 		void								OnSize(const EasyWindow* pWindow, int iWidth, int iHeight);
+		void								OnNcCalcSize(const EasyWindow* pWindow, int iWidth, int iHeight);
 		void								OnFocus(const EasyWindow* pWindow, bool bHasFocus);
 		void								OnMouseButton(const EasyWindow* pWindow, int iButton, bool bDown);
 		void								OnMouseMove(const EasyWindow* pWindow, int iX, int iY);

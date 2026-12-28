@@ -23,8 +23,9 @@
 //     src/audio/audio_decode.cpp src/audio/audio_player.cpp src/audio/act_audio.cpp \
 //     src/viewers/act.cpp src/viewers/act_library.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     build-release/lib/libdeflate/libdeflate.a -o test/audio_test.exe
-// (No extra system libraries: winmm.dll is loaded dynamically by audio_player.cpp.)
+//     src/ui/precise_sleep.cpp build-release/lib/libdeflate/libdeflate.a -lwinmm -o test/audio_test.exe
+// (winmm is linked only for timeGetDevCaps/timeBeginPeriod in precise_sleep.cpp; waveOut itself
+//  is still loaded dynamically by audio_player.cpp.)
 //
 // Environment overrides: DNT_AUDIO_SAMPLES, DNT_AUDIO_REFS, DNT_ACTS_DIR, DNT_PAK_DIR.
 

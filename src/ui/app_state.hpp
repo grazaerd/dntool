@@ -78,6 +78,9 @@ public:
 
     // Case-insensitive substring search over full paths. Returns up to `limit` (path, ref) pairs.
     std::vector<std::pair<std::string, EntryRef>> search(std::string_view query, std::size_t limit = 5000) const;
+    // All effective entries under `folderPrefix` (recursive; prefix is normalised to a folder
+    // with a trailing '\'; empty prefix = every file). Used by Files panel folder extraction.
+    std::vector<std::pair<std::string, EntryRef>> listPrefix(std::string_view folderPrefix) const;
 
     // DNT family provider backed by this workspace: all effective resource\ext\<prefix>*.dnt
     // files, sorted by lower-case basename. Caller must keep this Workspace alive.

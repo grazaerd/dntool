@@ -15,6 +15,10 @@ namespace ImWindow
 		m_bNeedRender = false;
 		m_bShowContent = true;
 		m_eHoveredArea = E_PLATFORMWINDOWHOVEREDAREA_NONE;
+		m_bHasSizeOverride = false;
+		m_oSizeOverride = ImVec2(0.f, 0.f);
+		m_bPaintedSynchronously = false;
+		m_bInSynchronousRepaint = false;
 
 		if (bCreateContext)
 		{
@@ -67,6 +71,11 @@ namespace ImWindow
 	ImVec2 ImwPlatformWindow::GetSize() const
 	{
 		return ImGui::GetIO().DisplaySize;
+	}
+
+	void* ImwPlatformWindow::GetWindowHandle() const
+	{
+		return NULL;
 	}
 
 	ImVec2 ImwPlatformWindow::GetNormalPosition() const
@@ -194,6 +203,43 @@ namespace ImWindow
 			RenderDrawLists(ImGui::GetDrawData());
 			RestoreContext(false);
 		}
+	}
+
+	bool ImwPlatformWindow::RepaintNowAtSize(int iWidth, int iHeight)
+	{
+		ImwWindowManager* pManager = ImwWindowManager::GetInstance();
+		if (NULL == pManager || iWidth <= 0 || iHeight <= 0 || m_bInSynchronousRepaint)
+			return false;
+
+		// Only safe between frames: not inside Paint/NewFrame/EndFrame or a context switch.
+		ImGuiContext* pCurrentContext = ImGui::GetCurrentContext();
+		if ((pCurrentContext != NULL && pCurrentContext->WithinFrameScope) ||
+			(m_pContext != NULL && m_pContext->WithinFrameScope) ||
+			IsContextSet())
+			return false;
+		if (NULL == m_pContext)
+			return false;
+
+		m_bInSynchronousRepaint = true;
+		m_bPaintedSynchronously = false;
+		m_bHasSizeOverride = true;
+		m_oSizeOverride = ImVec2((float)iWidth, (float)iHeight);
+
+		ImwPlatformWindow* pPreviousPlatformWindow = pManager->m_pCurrentPlatformWindow;
+		pManager->m_pCurrentPlatformWindow = this;
+		pManager->Paint(this);
+		pManager->PostPaint(this);
+		if (m_bNeedRender)
+		{
+			Render();
+		}
+		pManager->m_pCurrentPlatformWindow = pPreviousPlatformWindow;
+
+		m_bHasSizeOverride = false;
+		m_bInSynchronousRepaint = false;
+		m_bPaintedSynchronously = true;
+		pManager->m_bSynchronousFrame = true;
+		return true;
 	}
 
 	void ImwPlatformWindow::PaintContainer()

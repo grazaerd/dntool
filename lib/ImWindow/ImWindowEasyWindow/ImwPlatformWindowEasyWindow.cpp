@@ -136,8 +136,12 @@ bool ImwPlatformWindowEasyWindow::Init(ImwPlatformWindow* pMain)
 	if (m_eType == E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW)
 		eStyle = EasyWindow::E_STYLE_POPUP;
 
-	m_pWindow = EasyWindow::Create("ImwPlatformWindowEasyWindow", 800, 600, false, pMain != NULL ? pMainWindow->m_pWindow : NULL, eStyle, EasyWindow::E_FLAG_CATCH_ALT_KEY | EasyWindow::E_FLAG_ACCEPT_FILES_DROP | EasyWindow::E_FLAG_ALWAYS_CAPTURE_MOUSE_ON_CLICK);
+	EasyWindow::EWindowFlags eFlags = EasyWindow::E_FLAG_CATCH_ALT_KEY | EasyWindow::E_FLAG_ACCEPT_FILES_DROP | EasyWindow::E_FLAG_ALWAYS_CAPTURE_MOUSE_ON_CLICK;
+	if (UseCompositionSwapChain())
+		eFlags |= EasyWindow::E_FLAG_NO_REDIRECTION_BITMAP;
+	m_pWindow = EasyWindow::Create("ImwPlatformWindowEasyWindow", 800, 600, false, pMain != NULL ? pMainWindow->m_pWindow : NULL, eStyle, eFlags);
 	m_pWindow->OnSize.Set(this, &ImwPlatformWindowEasyWindow::OnSize);
+	m_pWindow->OnNcCalcSize.Set(this, &ImwPlatformWindowEasyWindow::OnNcCalcSize);
 	m_pWindow->OnClose.Set(this, &ImwPlatformWindowEasyWindow::OnClose);
 	m_pWindow->OnFocus.Set(this, &ImwPlatformWindowEasyWindow::OnFocus);
 	m_pWindow->OnMouseButton.Set(this, &ImwPlatformWindowEasyWindow::OnMouseButton);
@@ -163,9 +167,16 @@ ImVec2 ImwPlatformWindowEasyWindow::GetPosition() const
 
 ImVec2 ImwPlatformWindowEasyWindow::GetSize() const
 {
+	if (m_bHasSizeOverride)
+		return m_oSizeOverride;
 	int iWidth, iHeight;
 	m_pWindow->GetClientSize(&iWidth, &iHeight);
 	return ImVec2((float)iWidth, (float)iHeight);
+}
+
+void* ImwPlatformWindowEasyWindow::GetWindowHandle() const
+{
+	return m_pWindow != NULL ? m_pWindow->GetHandle() : NULL;
 }
 
 bool ImwPlatformWindowEasyWindow::IsWindowMaximized() const
@@ -271,6 +282,11 @@ void ImwPlatformWindowEasyWindow::OnSize(const EasyWindow* /*pWindow*/, int /*iW
 	int iClientWidth, iClientHeight;
 	m_pWindow->GetClientSize(&iClientWidth, &iClientHeight);
 	OnClientSize(iClientWidth, iClientHeight);
+}
+
+void ImwPlatformWindowEasyWindow::OnNcCalcSize(const EasyWindow* /*pWindow*/, int iWidth, int iHeight)
+{
+	OnBeforeClientSize(iWidth, iHeight);
 }
 
 void ImwPlatformWindowEasyWindow::OnFocus(const EasyWindow* /*pWindow*/, bool bHasFocus)

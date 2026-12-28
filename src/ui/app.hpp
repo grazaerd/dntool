@@ -11,6 +11,7 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,9 @@ public:
 
     // ---- status bar ----
     std::string statusText() const;
+    // True while the app has continuous visual work (3D mesh / ACT playback, pack/repack job)
+    // and should not enter the idle power-saver throttle.
+    bool wantsContinuousFrames() const;
 
     // ---- model state used by panels ----
     Workspace& workspace() { return m_workspace; }
@@ -158,6 +162,10 @@ private:
     // Files
     void drawFileTreeDir(const DirNode& dir, const std::string& pathPrefix);
     void updateFilterResults();
+    void extractFileDialog(const std::string& fullPath, const EntryRef& ref);
+    void extractFolderDialog(const std::string& pathPrefix, const std::string& label);
+    void startExtractJob(std::vector<std::pair<std::string, EntryRef>> items, const std::string& destRoot,
+                         const std::string& singleDestFile, const std::string& label);
 
     // Pack / Repack jobs
     void startPackJob();
@@ -235,6 +243,11 @@ private:
     int m_meshAnimIndex = -1;
     float m_meshFrame = 0.0f;
     bool m_meshPlaying = true;
+    bool m_meshLoop = true; // Loop animation when reaching the end (mesh + ACT viewer checkbox)
+    // Wall-clock timestamp for the 3D/ACT playhead/FX/audio timeline so animation timing is
+    // independent of GUI FPS (no ImGui::GetIO().DeltaTime accumulation).
+    std::chrono::steady_clock::time_point m_viewerLastWallTime{};
+    bool m_viewerWallTimeValid = false;
     bool m_meshWire = false;
     bool m_meshGrid = true;
     float m_meshBg[3] = {0x33 / 255.0f, 0x33 / 255.0f, 0x33 / 255.0f}; // 3D viewport background color (RGB)

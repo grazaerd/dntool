@@ -21,6 +21,7 @@
 #include "ui/file_dialog.hpp"
 #include "ui/log_view.hpp"
 #include "ui/platform_win32.hpp"
+#include "ui/precise_sleep.hpp"
 #include "ui/theme.hpp"
 #include "viewers/act.hpp"
 #include "viewers/ani.hpp"
@@ -311,7 +312,16 @@ void DntApp::init(ImWindow::ImwWindowManagerDX11* mgr) {
     m_device = mgr ? mgr->GetDX11Device() : nullptr;
     m_context = mgr ? mgr->GetDX11DeviceContext() : nullptr;
     m_relations.setProvider(m_workspace.familyProvider());
+    m_meshRenderer.set_shader_pack_provider(
+        [this](const std::string& name) -> std::vector<std::uint8_t> { return readAssetBytes(name); });
     dntui::app_log().info("DNTool initialized (DX11 / ImGui / ImWindow)");
+}
+
+bool DntApp::wantsContinuousFrames() const {
+    if (jobRunning()) return true;
+    if (m_kind == ViewerKind::Mesh && m_meshPlaying) return true;
+    if (m_kind == ViewerKind::Act && m_meshPlaying) return true;
+    return false;
 }
 
 void DntApp::requestExit() {
@@ -420,6 +430,8 @@ void DntApp::clearViewer() {
     m_meshAnimIndex = -1;
     m_meshFrame = 0.0f;
     m_meshPlaying = true;
+    m_viewerLastWallTime = {};
+    m_viewerWallTimeValid = false;
     m_meshInfo.clear();
     m_meshTexCache.clear();
     m_overrideAction = nullptr;
@@ -1432,17 +1444,41 @@ void DntApp::drawMeshViewer() {
             if (ImGui::Button(m_meshPlaying ? "Pause" : "Play")) {
                 m_meshPlaying = !m_meshPlaying;
                 const int fc2 = m_meshRenderer.frame_count();
+                if (m_meshPlaying) {
+                    if (fc2 > 0 && m_meshFrame >= static_cast<float>(fc2) - 1e-3f) {
+                        m_meshFrame = 0.0f;
+                        m_meshFxSeek = true;
+                    }
+                    m_viewerWallTimeValid = false;
+                }
                 if (m_audioSched) {
                     if (m_meshPlaying) m_audioSched->start(m_meshFrame, fc2, 1.0f);
                     else m_audioSched->pause();
                 }
             }
+            same2();
+            const bool loopToggled = ImGui::Checkbox("Loop", &m_meshLoop);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loop animation at the end (off: stop at last frame)");
             const int fc = m_meshRenderer.frame_count();
+            // Turning Loop back on while stopped on the end frame resumes playback from frame 0.
+            if (loopToggled && m_meshLoop && !m_meshPlaying && fc > 0 &&
+                m_meshFrame >= static_cast<float>(fc - 1) - 1e-3f) {
+                m_meshFrame = 0.0f;
+                m_meshFxSeek = true;
+                m_meshPlaying = true;
+                m_viewerWallTimeValid = false;
+                if (m_audioSched) {
+                    m_audioSched->pause();
+                    m_audioSched->start(0.0f, fc, 1.0f);
+                }
+            }
             if (fc > 0) {
                 same2();
                 ImGui::SetNextItemWidth(150.0f);
                 const float maxF = static_cast<float>(std::max(0, fc - 1));
-                if (m_meshFrame > maxF) m_meshFrame = maxF;
+                // Only clamp when paused: while playing the frame may sit between maxF and fc
+                // before wrapping; clamping every frame stalled the loop at non-60 Hz FPS.
+                if (!m_meshPlaying && m_meshFrame > maxF) m_meshFrame = maxF;
                 if (ImGui::SliderFloat("##mesh_frame", &m_meshFrame, 0.0f, maxF, "%.0f")) {
                     m_meshPlaying = false;
                     m_meshFxSeek = true;
@@ -1501,13 +1537,32 @@ void DntApp::draw3DCanvas(int fc) {
         ImGui::TextUnformatted(("MeshRenderer resize failed: " + m_meshRenderer.last_error()).c_str());
         return;
     }
+    // Animation/FX/audio playhead advances from the wall clock (steady_clock), NOT from
+    // ImGui::GetIO().DeltaTime accumulated per GUI frame: timing stays real-time at any
+    // GUI FPS (5 FPS power saver, 60 Hz, 100 Hz, stalls) and never catches up/doubles.
+    const auto wallNow = std::chrono::steady_clock::now();
+    double wallDelta = 0.0;
+    if (m_viewerWallTimeValid) {
+        wallDelta = std::chrono::duration<double>(wallNow - m_viewerLastWallTime).count();
+    }
+    m_viewerLastWallTime = wallNow;
+    m_viewerWallTimeValid = true;
+    if (!(wallDelta > 0.0)) wallDelta = 0.0;
+
     bool wrapped = false;
     if (m_meshPlaying && fc > 0) {
-        m_meshFrame += ImGui::GetIO().DeltaTime * 60.0f;
+        m_meshFrame += static_cast<float>(wallDelta * 60.0);
         if (m_meshFrame >= static_cast<float>(fc)) {
-            m_meshFrame = std::fmod(m_meshFrame, static_cast<float>(fc));
-            m_meshFxSeek = true;
-            wrapped = true;
+            if (m_meshLoop) {
+                m_meshFrame = std::fmod(m_meshFrame, static_cast<float>(fc));
+                m_meshFxSeek = true;
+                wrapped = true;
+            } else {
+                // Loop off: stop on the last frame and pause audio.
+                m_meshFrame = static_cast<float>(std::max(0, fc - 1));
+                m_meshPlaying = false;
+                if (m_audioSched) m_audioSched->pause();
+            }
         }
     }
     if (m_audioSched) {
@@ -1564,7 +1619,9 @@ void DntApp::draw3DCanvas(int fc) {
             dnt::viewers::MeshRenderer::reset_camera(m_meshCam);
         }
         if (fwd != 0.0f || right != 0.0f || up != 0.0f) {
-            const float speed = 60.0f * io.DeltaTime * (io.KeyShift ? 3.0f : 1.0f);
+            // Fixed wall-clock movement speed too, clamped so a long stall does not teleport.
+            const float moveDt = static_cast<float>(std::min(wallDelta, 0.25));
+            const float speed = 60.0f * moveDt * (io.KeyShift ? 3.0f : 1.0f);
             dnt::viewers::MeshRenderer::move_camera(m_meshCam, fwd, right, up, speed);
         }
     }
@@ -1792,6 +1849,7 @@ bool DntApp::applyActAction(int index) {
     m_overrideAction = &act; // stable: m_viewAct is only replaced in openAct/loadActChild
     m_meshFrame = 0.0f;
     m_meshPlaying = true;
+    m_viewerWallTimeValid = false;
     m_meshFxSeek = true;
     m_actPlaybackFrames = actActionFrames(act);
     if (m_audioSched) m_audioSched->pause();
@@ -2311,6 +2369,13 @@ void DntApp::drawActViewer() {
     ImGui::SameLine();
     if (ImGui::Button(m_meshPlaying ? "Pause" : "Play")) {
         m_meshPlaying = !m_meshPlaying;
+        if (m_meshPlaying) {
+            if (fc > 0 && m_meshFrame >= static_cast<float>(fc) - 1e-3f) {
+                m_meshFrame = 0.0f;
+                m_meshFxSeek = true;
+            }
+            m_viewerWallTimeValid = false;
+        }
         if (m_audioSched) {
             if (m_meshPlaying) m_audioSched->start(m_meshFrame, fc, 1.0f);
             else m_audioSched->pause();
@@ -2321,6 +2386,7 @@ void DntApp::drawActViewer() {
         m_meshFrame = 0.0f;
         m_meshFxSeek = true;
         m_meshPlaying = true;
+        m_viewerWallTimeValid = false;
         if (m_audioSched) {
             m_audioSched->pause();
             m_audioSched->start(0.0f, fc, 1.0f);
@@ -2328,10 +2394,25 @@ void DntApp::drawActViewer() {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replay the selected action from frame 0");
     ImGui::SameLine();
+    const bool loopToggled = ImGui::Checkbox("Loop", &m_meshLoop);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Loop action at the end (off: stop at last frame)");
+    // Turning Loop back on while stopped on the end frame resumes playback from frame 0.
+    if (loopToggled && m_meshLoop && !m_meshPlaying && fc > 0 &&
+        m_meshFrame >= static_cast<float>(fc - 1) - 1e-3f) {
+        m_meshFrame = 0.0f;
+        m_meshFxSeek = true;
+        m_meshPlaying = true;
+        m_viewerWallTimeValid = false;
+        if (m_audioSched) {
+            m_audioSched->pause();
+            m_audioSched->start(0.0f, fc, 1.0f);
+        }
+    }
+    ImGui::SameLine();
     ImGui::SetNextItemWidth(150.0f);
     {
         const float maxF = static_cast<float>(std::max(0, fc - 1));
-        if (m_meshFrame > maxF) m_meshFrame = maxF;
+        if (!m_meshPlaying && m_meshFrame > maxF) m_meshFrame = maxF;
         if (ImGui::SliderFloat("##act_frame", &m_meshFrame, 0.0f, maxF, "%.0f")) {
             m_meshPlaying = false;
             m_meshFxSeek = true;
@@ -2457,6 +2538,121 @@ void DntApp::pollJob() {
     }
 }
 
+// ---- Extract to disk (Files panel right-click) -------------------------------------------
+void DntApp::extractFileDialog(const std::string& fullPath, const EntryRef& ref) {
+    if (jobRunning()) {
+        dntui::app_log().warn("Cannot extract while another job is running");
+        return;
+    }
+    const std::size_t slash = fullPath.find_last_of('\\');
+    const std::string base = slash == std::string::npos ? fullPath : fullPath.substr(slash + 1);
+    std::wstring wideName = dntui::utf8_to_wide(base.c_str());
+    std::string dest = dntui::save_file_dialog(dntui::active_window(), L"Extract file",
+                                               {{L"All Files (*.*)", L"*.*"}}, L"", wideName.c_str());
+    if (dest.empty()) return;
+    startExtractJob({{fullPath, ref}}, "", dest, base);
+}
+
+void DntApp::extractFolderDialog(const std::string& pathPrefix, const std::string& label) {
+    if (jobRunning()) {
+        dntui::app_log().warn("Cannot extract while another job is running");
+        return;
+    }
+    std::string dest = dntui::open_folder_dialog(dntui::active_window(), L"Select folder to extract into");
+    if (dest.empty()) return;
+    auto items = m_workspace.listPrefix(pathPrefix);
+    if (items.empty()) {
+        dntui::app_log().warn("Extract: no files under '%s'", label.c_str());
+        return;
+    }
+    startExtractJob(std::move(items), dest, "", label);
+}
+
+void DntApp::startExtractJob(std::vector<std::pair<std::string, EntryRef>> items, const std::string& destRoot,
+                             const std::string& singleDestFile, const std::string& label) {
+    if (jobRunning()) return;
+    if (m_jobThread.joinable()) m_jobThread.join();
+    if (items.empty()) return;
+    auto st = std::make_shared<JobState>();
+    st->kind = "Extract";
+    st->running.store(true);
+    m_jobState = st;
+    m_jobLastMessage = "Extracting...";
+    dntui::app_log().info("Extract: %s (%zu file(s)) -> '%s'", label.c_str(), items.size(),
+                          singleDestFile.empty() ? destRoot.c_str() : singleDestFile.c_str());
+    const Workspace* ws = &m_workspace;
+    m_jobThread = std::thread([st, items = std::move(items), destRoot, singleDestFile, label, ws]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            std::size_t ok = 0, failed = 0;
+            std::uint64_t bytesTotal = 0;
+            std::vector<std::uint8_t> bytes;
+            std::string firstError;
+            for (const auto& item : items) {
+                std::string err;
+                if (!ws->read(item.second, bytes, &err)) {
+                    if (firstError.empty()) firstError = item.first + ": " + err;
+                    ++failed;
+                    continue;
+                }
+                std::filesystem::path dst;
+                if (!singleDestFile.empty()) {
+                    dst = pak::utf8ToPath(singleDestFile);
+                } else {
+                    // Keep PAK folder structure under destRoot; strip leading slashes and reject
+                    // '..' components so a malformed entry cannot escape the destination.
+                    std::filesystem::path rel;
+                    std::size_t start = 0;
+                    while (start < item.first.size()) {
+                        std::size_t end = item.first.find_first_of("\\/", start);
+                        if (end == std::string::npos) end = item.first.size();
+                        const std::string comp = item.first.substr(start, end - start);
+                        if (!comp.empty() && comp != "." && comp != "..") rel /= pak::utf8ToPath(comp);
+                        start = end + 1;
+                    }
+                    if (rel.empty()) {
+                        if (firstError.empty()) firstError = item.first + ": invalid destination path";
+                        ++failed;
+                        continue;
+                    }
+                    dst = pak::utf8ToPath(destRoot) / rel;
+                }
+                try {
+                    pak::writeFileBytes(dst, bytes.data(), bytes.size(), true);
+                    bytesTotal += bytes.size();
+                    ++ok;
+                } catch (const std::exception& ex) {
+                    if (firstError.empty()) firstError = item.first + ": " + ex.what();
+                    ++failed;
+                }
+            }
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            std::string msg = std::to_string(ok) + " file(s), " + std::to_string(bytesTotal) + " bytes";
+            if (failed != 0) msg += ", " + std::to_string(failed) + " failed";
+            msg += " (" + std::to_string(ms) + " ms)";
+            {
+                std::lock_guard<std::mutex> lk(st->mutex);
+                if (failed != 0 && ok == 0) st->error = firstError.empty() ? "extract failed" : firstError;
+                else st->summary = msg;
+            }
+            if (failed != 0) {
+                dntui::app_log().warn("Extract finished with %zu failure(s): %s%s%s", failed, msg.c_str(),
+                                      firstError.empty() ? "" : " | first: ", firstError.c_str());
+            } else {
+                dntui::app_log().info("Extract finished: %s", msg.c_str());
+            }
+        } catch (const std::exception& ex) {
+            {
+                std::lock_guard<std::mutex> lk(st->mutex);
+                st->error = ex.what();
+            }
+            dntui::app_log().error("Extract failed: %s", ex.what());
+        }
+        st->running.store(false);
+        st->done.store(true);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Panel drawing
 // ---------------------------------------------------------------------------
@@ -2524,6 +2720,10 @@ void DntApp::drawFilesPanel() {
         std::snprintf(info, sizeof(info), "%zu PAK%s  \xE2\x80\xA2  %zu files", m_workspace.pakCount(), m_workspace.pakCount() == 1 ? "" : "s",
                       m_workspace.fileCount());
         ImGui::TextUnformatted(info);
+        if (ImGui::BeginPopupContextItem("##files_info_ctx")) {
+            if (ImGui::MenuItem("Extract all files...")) extractFolderDialog("", "all files");
+            ImGui::EndPopup();
+        }
     } else {
         ImGui::TextDisabled("No PAK loaded. Use Open PAK / Open Folder (or Open Folder of PAKs).");
     }
@@ -2557,6 +2757,10 @@ void DntApp::drawFilesPanel() {
                 if (ImGui::Selectable(item.first.c_str(), selected)) {
                     selectFile(item.second, item.first);
                 }
+                if (ImGui::BeginPopupContextItem("##filter_ctx")) {
+                    if (ImGui::MenuItem("Extract file...")) extractFileDialog(item.first, item.second);
+                    ImGui::EndPopup();
+                }
                 ImGui::PopID();
             }
         }
@@ -2567,6 +2771,10 @@ void DntApp::drawFilesPanel() {
     ImGui::BeginChild("##file_tree", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
     const DirNode* root = m_workspace.root();
     if (root) drawFileTreeDir(*root, "");
+    if (ImGui::BeginPopupContextWindow("##tree_ctx", ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
+        if (ImGui::MenuItem("Extract all files...")) extractFolderDialog("", "all files");
+        ImGui::EndPopup();
+    }
     ImGui::EndChild();
 }
 
@@ -2581,8 +2789,14 @@ void DntApp::drawFileTreeDir(const DirNode& dir, const std::string& pathPrefix) 
         ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
         if (child.dirs.empty() && child.files.empty()) flags |= ImGuiTreeNodeFlags_Leaf;
         const std::string label = child.name.empty() ? "/" : child.name;
-        if (ImGui::TreeNodeEx("##dir", flags, "%s", label.c_str())) {
-            drawFileTreeDir(child, pathPrefix + child.name + "\\");
+        const std::string childPath = pathPrefix + child.name + "\\";
+        const bool nodeOpen = ImGui::TreeNodeEx("##dir", flags, "%s", label.c_str());
+        if (ImGui::BeginPopupContextItem("##dir_ctx")) {
+            if (ImGui::MenuItem("Extract folder...")) extractFolderDialog(childPath, child.name);
+            ImGui::EndPopup();
+        }
+        if (nodeOpen) {
+            drawFileTreeDir(child, childPath);
             ImGui::TreePop();
         }
         ImGui::PopID();
@@ -2596,6 +2810,10 @@ void DntApp::drawFileTreeDir(const DirNode& dir, const std::string& pathPrefix) 
         ImGui::PushID(&f);
         if (ImGui::Selectable(f.name.c_str(), selected)) {
             selectFile(f.ref, fullPath);
+        }
+        if (ImGui::BeginPopupContextItem("##file_ctx")) {
+            if (ImGui::MenuItem("Extract file...")) extractFileDialog(fullPath, f.ref);
+            ImGui::EndPopup();
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s\n%llu bytes", fullPath.c_str(), static_cast<unsigned long long>(f.size));
@@ -3116,16 +3334,52 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
     };
     // Save synchronously when the title-bar X / WM_CLOSE arrives (window still alive here).
     mgr.SetMainWindowCloseCallback([&]() { persistNow(); });
-    auto nextAutosave = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    // Main loop: frame pacing follows the refresh rate of the monitor the window is on
+    // (re-queried when the window moves to another monitor / once per second), with an
+    // idle power-saver (event-woken low-FPS throttle) when there is no input and no
+    // continuous 3D/ACT/job work. Sleep is replaced by dntui::precise_sleep.
+    using Clock = std::chrono::steady_clock;
+    const double kDefaultRefreshHz = 60.0;
+    const double kPowerSaverIdleHz = 5.0;
+    const double kPowerSaverIdleSeconds = 1.0;
+    ImWindow::ImwPlatformWindow* mainWin = mgr.GetMainPlatformWindow();
+    void* mainHwnd = mainWin ? mainWin->GetWindowHandle() : nullptr;
+    double refreshHz = kDefaultRefreshHz;
+    void* lastMonitor = nullptr;
+    Clock::time_point lastRefreshQuery{};
+    auto nextAutosave = Clock::now() + std::chrono::seconds(1);
     bool exitSaved = false;
-    while (mgr.Run(false) && mgr.Run(true)) {
+    auto lastInputTime = Clock::now();
+    uint64_t lastInputHash = 0;
+    bool haveInputHash = false;
+    auto nextFrame = Clock::now();
+    double lastPeriod = 1.0 / refreshHz;
+
+    auto input_hash = [](ImGuiIO& io) -> uint64_t {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(static_cast<uint64_t>(static_cast<int64_t>(io.MousePos.x * 16.0f)));
+        mix(static_cast<uint64_t>(static_cast<int64_t>(io.MousePos.y * 16.0f)));
+        for (int i = 0; i < 5; ++i) mix(io.MouseDown[i] ? static_cast<uint64_t>(i + 1) : 0ull);
+        mix(static_cast<uint64_t>(static_cast<int64_t>(io.MouseWheel * 1000.0f)));
+        mix(static_cast<uint64_t>(static_cast<int64_t>(io.MouseWheelH * 1000.0f)));
+        for (int i = 0; i < ImGuiKey_NamedKey_COUNT; ++i)
+            if (io.KeysData[i].Down) mix(static_cast<uint64_t>(i + 1) * 2654435761ull);
+        if (io.WantTextInput) mix(0x12345678ull);
+        return h;
+    };
+
+    while (true) {
+        const auto frameStart = Clock::now();
+        if (!mgr.Run(false)) break;
+        if (!mgr.Run(true)) break;
         // Deferred layout reset: handled between frames (no active paint/ImGui context switch)
         // so ImWindow can safely rebuild the containers and recreate the panels.
         if (app.takeResetLayoutRequest()) {
             app.resetDefaultLayout();
             persistNow();
         }
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = Clock::now();
         if (mgr.IsExiting()) {
             // File > Exit path: window/containers are still alive here; next Run(false) destroys.
             if (!exitSaved) {
@@ -3142,7 +3396,62 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
                 nextAutosave = now + std::chrono::seconds(1);
             }
         }
-        Sleep(16);
+
+        const bool syncResized = mgr.WasResizedSynchronously();
+        ImGuiIO* io = (mainWin && mainWin->GetContext()) ? &mainWin->GetContext()->IO : nullptr;
+        if (io) {
+            const uint64_t h = input_hash(*io);
+            if (!haveInputHash || h != lastInputHash) {
+                haveInputHash = true;
+                lastInputHash = h;
+                lastInputTime = now;
+            }
+        }
+
+        if (mainHwnd != nullptr) {
+            void* mon = dntui::window_monitor(mainHwnd);
+            if (mon != lastMonitor || now - lastRefreshQuery >= std::chrono::seconds(1)) {
+                lastMonitor = mon;
+                lastRefreshQuery = now;
+                const int hz = dntui::window_refresh_rate_hz(mainHwnd);
+                if (hz > 0) refreshHz = static_cast<double>(hz);
+            }
+        }
+
+        const bool minimized = mainWin && mainWin->IsWindowMinimized();
+        bool inputActive = (now - lastInputTime) < std::chrono::duration<double>(kPowerSaverIdleSeconds);
+        if (io) {
+            if (io->WantTextInput || io->NavActive) inputActive = true;
+            for (int i = 0; i < 5; ++i) if (io->MouseDown[i]) inputActive = true;
+        }
+        const bool active = app.wantsContinuousFrames() || inputActive;
+        const double targetHz = (minimized || !active)
+            ? std::min(refreshHz, kPowerSaverIdleHz)
+            : refreshHz;
+        const double period = 1.0 / (targetHz > 0.0 ? targetHz : kDefaultRefreshHz);
+
+        if (syncResized) {
+            // A synchronous resize frame already waited on the compositor; process queued
+            // resize messages back-to-back without an extra sleep.
+            nextFrame = Clock::now();
+            lastPeriod = period;
+            continue;
+        }
+        if (std::abs(period - lastPeriod) > 1e-9 || nextFrame < frameStart) {
+            nextFrame = frameStart;
+            lastPeriod = period;
+        }
+        nextFrame += std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(period));
+        const auto sleepDur = nextFrame - Clock::now();
+        if (sleepDur > Clock::duration::zero()) {
+            const double seconds = std::chrono::duration<double>(sleepDur).count();
+            if (minimized || !active) {
+                // Idle power saver: block until a message/input arrives (or the idle timeout).
+                dntui::wait_for_message_or_timeout(seconds);
+            } else {
+                dntui::precise_sleep(seconds);
+            }
+        }
     }
     mgr.SetMainWindowCloseCallback(nullptr);
     (void)hadState;

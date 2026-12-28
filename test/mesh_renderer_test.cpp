@@ -15,8 +15,8 @@
 //     src/viewers/mesh_renderer.cpp src/viewers/dds.cpp src/viewers/msh.cpp src/viewers/skn.cpp \
 //     src/viewers/ani.cpp src/viewers/skeleton.cpp src/viewers/material.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     build-release/lib/libdeflate/libdeflate.a -ld3d11 -ldxgi -ld3dcompiler -luuid \
-//     -o test/mesh_renderer_test.exe
+//     src/pak/shader_pack.cpp build-release/lib/libdeflate/libdeflate.a -ld3d11 -ldxgi \
+//     -ld3dcompiler -luuid -o test/mesh_renderer_test.exe
 
 #include <d3d11.h>
 #include <dxgi.h>

@@ -72,6 +72,11 @@ class EffectSystem;
 // file bytes (the caller searches its loaded PAKs / disk).  Return an empty vector when the
 // file cannot be resolved; the renderer then falls back to an untextured (white) material.
 using TextureProvider = std::function<std::vector<std::uint8_t>(const std::string& dds_file_name)>;
+// Resolves a game shader-pack name (e.g. "resource\sharedeffect\dnshaders2.dat") to raw SHD1
+// bytes from the loaded PAKs / disk. When available the FX pass uses the client's compiled
+// vertex/pixel shaders (vs_default, fs_particle, fs_flat, fs_diffuseuvscroll, ...) instead
+// of the built-in approximation HLSL.
+using ShaderPackProvider = std::function<std::vector<std::uint8_t>(const std::string& shader_pack_name)>;
 
 // Orbit camera in normalized model space (model center at origin, extent ~60 units).
 struct Camera {
@@ -103,6 +108,13 @@ public:
     // before resize()/set_scene()/render().  Calling it again releases old GPU objects and
     // re-initializes.  Returns false and fills last_error() on failure.
     bool init(ID3D11Device* device, ID3D11DeviceContext* context);
+
+    // Sets the provider used to load resource\sharedeffect\dnshaders2.dat (SHD1 game shader
+    // pack). May be called before or after init(); may be empty to keep the built-in FX shaders.
+    void set_shader_pack_provider(ShaderPackProvider provider);
+    // True when the FX pass is using the game's DNshaders2 SHD1 shaders (vs_default/fs_particle/
+    // fs_flat/...); false when the built-in approximation HLSL is used.
+    bool using_game_fx_shaders() const;
 
     // Replaces the scene.  msh is required; skn/ani may be null (no materials / static mesh).
     // animIndex < 0 or a compound / empty Ani selects the static rest pose.  provider may be

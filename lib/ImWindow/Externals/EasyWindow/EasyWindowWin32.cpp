@@ -5,6 +5,10 @@
 
 #include <windows.h>
 
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
+
 #define EW_OVERRIDE override
 
 class EasyWindowWin32 : public EasyWindow
@@ -170,6 +174,11 @@ public:
 		if ((eFlags & E_FLAG_ACCEPT_FILES_DROP) != 0)
 		{
 			iWindowExStyle |= WS_EX_ACCEPTFILES;
+		}
+
+		if ((eFlags & E_FLAG_NO_REDIRECTION_BITMAP) != 0)
+		{
+			iWindowExStyle |= WS_EX_NOREDIRECTIONBITMAP;
 		}
 
 		m_bBorderless = eStyle == E_STYLE_BORDERLESS || eStyle == E_STYLE_BORDERLESS_RESIZABLE;
@@ -697,6 +706,15 @@ protected:
 						pSizeParams->rgrc[0].top += pThis->m_oBorderThickness.top;
 						pSizeParams->rgrc[0].right -= pThis->m_oBorderThickness.right;
 						pSizeParams->rgrc[0].bottom -= pThis->m_oBorderThickness.bottom;
+					}
+					if (pSizeParams != NULL && pThis->OnNcCalcSize.IsSet())
+					{
+						const int iWidth = (int)(pSizeParams->rgrc[0].right - pSizeParams->rgrc[0].left);
+						const int iHeight = (int)(pSizeParams->rgrc[0].bottom - pSizeParams->rgrc[0].top);
+						if (iWidth > 0 && iHeight > 0)
+						{
+							pThis->OnNcCalcSize(pThis, iWidth, iHeight);
+						}
 					}
 					return 0;
 				}

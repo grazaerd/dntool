@@ -520,6 +520,33 @@ bool Workspace::findFile(std::string_view pathOrNameIgnoreCase, EntryRef& out, s
     return false;
 }
 
+std::vector<std::pair<std::string, EntryRef>> Workspace::listPrefix(std::string_view folderPrefix) const {
+    std::string prefix = toLowerAscii(folderPrefix);
+    for (char& c : prefix) {
+        if (c == '/') c = '\\';
+    }
+    while (!prefix.empty() && prefix.front() == '\\') prefix.erase(prefix.begin());
+    if (!prefix.empty() && prefix.back() != '\\') prefix.push_back('\\');
+    std::vector<std::pair<std::string, EntryRef>> out;
+    // Lowercase-path index: all files under one folder form a contiguous range.
+    auto it = prefix.empty() ? m_byLowerPath.begin()
+                             : std::lower_bound(m_byLowerPath.begin(), m_byLowerPath.end(), prefix,
+                                                [this](std::uint32_t idx, const std::string& key) {
+                                                    return ciCmp(m_paths[idx], key) < 0;
+                                                });
+    for (; it != m_byLowerPath.end(); ++it) {
+        const std::string& p = m_paths[*it];
+        if (!prefix.empty()) {
+            if (p.size() < prefix.size()) continue;
+            if (ciCmp(std::string_view(p).substr(0, prefix.size()), prefix) != 0) break;
+        }
+        auto eit = m_entries.find(p);
+        if (eit == m_entries.end()) continue;
+        out.emplace_back(p, eit->second);
+    }
+    return out;
+}
+
 std::vector<std::pair<std::string, EntryRef>> Workspace::search(std::string_view query, std::size_t limit) const {
     std::vector<std::pair<std::string, EntryRef>> out;
     std::string q = toLowerAscii(query);

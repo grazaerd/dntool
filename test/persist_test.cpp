@@ -10,7 +10,7 @@
 //       J:\dntool\test\persist_test.cpp J:\dntool\src\ui\persist.cpp ^
 //       J:\dntool\build-release\lib\ImWindow\libImWindow.a ^
 //       J:\dntool\build-release\lib\ImWindow\Externals\imgui\libimgui.a ^
-//       -ld3d11 -ldxgi -ld3dcompiler -lole32 -ldwmapi -lgdi32 -luser32 -lshell32 -ladvapi32 ^
+//       -ld3d11 -ldxgi -ldcomp -ld3dcompiler -lole32 -ldwmapi -lgdi32 -luser32 -lshell32 -ladvapi32 ^
 //       -o J:\dntool\test\persist_test_imw.exe
 //
 // Uses %TEMP%\dntool_persist_test_<pid> (removed on exit); never touches the real state file

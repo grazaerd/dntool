@@ -22,4 +22,10 @@ void install_win32_clipboard(ImGuiContext* ctx = nullptr);
 // platform window context owned by the ImWindow manager.
 void install_win32_clipboard_all(ImWindow::ImwWindowManager& mgr);
 
+// Monitor of the window (nearest monitor), monitor refresh rate in Hz (0 if unavailable),
+// and a message-wait used by the idle power-saver (returns true if a message/input arrived).
+void* window_monitor(void* hwnd);
+int window_refresh_rate_hz(void* hwnd);
+bool wait_for_message_or_timeout(double seconds);
+
 } // namespace dntui

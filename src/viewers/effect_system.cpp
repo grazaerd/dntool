@@ -306,10 +306,12 @@ struct Instance {
     float ptc_max_life = 0.0f;
     std::vector<SubPtc> sub_ptcs;
     float duration_frames = 0.0f;
-    // Signal-80 linear fade-out over totalFrame ticks.
+    // Signal-80 linear fade-out over totalFrame ticks (timeline-frame based, independent of
+    // how often evaluate/update is called: fade_stop_frame is the stop signal's frame).
     float fade_frames_left = 0.0f;
     float fade_frames_total = 0.0f;
     float fade_mul = 1.0f;
+    float fade_stop_frame = 0.0f;
 };
 
 // Cached load result for a .ptc/.eff key.
@@ -591,13 +593,15 @@ struct EffectSystem::Impl {
                                 sm.db = 1.0f;
                                 sm.da = mat.alpha;
                                 const std::string fx_low = lower_ascii(mat.fxName);
+                                sm.fx_name = mat.fxName;
                                 sm.lit = fx_low.find("diffuse") != std::string::npos &&
                                          fx_low.find("flat") == std::string::npos &&
                                          fx_low.find("skybox") == std::string::npos;
                                 // DiffuseUVScroll* FX meshes: scroll speeds + mask texture from the
                                 // SKN parameters (game PS 102994 lines 161-173: mask.r scales the
                                 // frac(scroll*time) UV offset, mask.a scales the diffuse alpha).
-                                sm.scroll_mask = fx_low.find("diffuseuvscroll") != std::string::npos;
+                                sm.scroll_mask = fx_low.find("diffuseuvscroll") != std::string::npos ||
+                                                 fx_low.find("flatuvscroll") != std::string::npos;
                                 if (sm.scroll_mask && match != nullptr) {
                                     if (const SknParameter* p = match->findParam("g_ScrollSpeedU")) sm.scroll_u = p->floatVal;
                                     if (const SknParameter* p = match->findParam("g_ScrollSpeedV")) sm.scroll_v = p->floatVal;
@@ -905,13 +909,14 @@ struct EffectSystem::Impl {
             if (base_name(inst.file_name) != target) continue;
             if (sp.stop_immediate) {
                 active.erase(active.begin() + i);
-            } else if (inst.fade_frames_left <= 0.0f) {
+            } else if (inst.fade_frames_total <= 0.0f) {
                 inst.loop = false;
                 inst.fade_frames_total = std::max(
                     1.0f, inst.eff && inst.eff->total_frame > 0 ? static_cast<float>(inst.eff->total_frame)
                                                                  : inst.duration_frames);
                 inst.fade_frames_left = inst.fade_frames_total;
                 inst.fade_mul = 1.0f;
+                inst.fade_stop_frame = static_cast<float>(sp.start_frame);
             }
         }
     }
@@ -1184,8 +1189,12 @@ struct EffectSystem::Impl {
             // Both ANI and effect timelines are 60 fps (client CDnActionBase fps = 60).
             const float age = frame - inst.trigger_frame;
             if (age < 0.0f) continue;
-            if (inst.fade_frames_left > 0.0f) {
-                inst.fade_frames_left -= 1.0f;
+            if (inst.fade_frames_total > 0.0f) {
+                // Timeline-based fade: first decrement happens at the stop frame ((T-1)/T,
+                // matching the reference 60 fps per-frame countdown) but large/irregular
+                // frame steps scale by elapsed frames, not by evaluate() call count.
+                const float elapsed = frame - (inst.fade_stop_frame - 1.0f);
+                inst.fade_frames_left = std::max(0.0f, inst.fade_frames_total - elapsed);
                 inst.fade_mul = clamp01(inst.fade_frames_left / std::max(1.0f, inst.fade_frames_total));
                 if (inst.fade_mul <= 0.0f) {
                     active.erase(active.begin() + idx);

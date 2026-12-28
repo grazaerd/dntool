@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
+#include "pak/shader_pack.hpp"
 #include "viewers/ani.hpp"
 #include "viewers/dds.hpp"
 #include "viewers/effect_system.hpp"
@@ -396,7 +398,10 @@ struct VSOut
     float4 pos     : SV_Position;
     float2 uv      : TEXCOORD0;
     float4 col     : COLOR0;
-    float3 viewPos : TEXCOORD1;
+    float3 screen  : TEXCOORD1; // screen UV (fs_particle_bump); xy = pixel / viewport
+    float3 viewPos : TEXCOORD2; // view-space position for the built-in lit fallback
+    float3 t7      : TEXCOORD7;
+    float4 fog     : FOGFACTOR;
 };
 
 VSOut VSMain(VSIn i)
@@ -415,7 +420,71 @@ VSOut VSMain(VSIn i)
     o.pos = float4(x1 * focal / halfW, y2 * focal / halfH, depth * z2, z2);
     o.uv = i.uv;
     o.col = i.col;
+    float ndcX = x1 * focal / (halfW * max(z2, 1e-5));
+    float ndcY = y2 * focal / (halfH * max(z2, 1e-5));
+    o.screen = float3(ndcX * 0.5 + 0.5, 0.5 - ndcY * 0.5, 0.0);
     o.viewPos = float3(x1, y2, z2);
+    o.t7 = float3(0.0, 0.0, 0.0);
+    o.fog = float4(0.0, 0.0, 1.0, 0.0);
+    return o;
+}
+)HLSL";
+
+// Vertex-shader adapter for the game's compiled fs_particle / fs_particle_bump pixel shaders
+// (dnshaders2.dat). The output semantics are declared in the exact order/masks expected by
+// those pixel shaders (SV_Position, COLOR, TEXCOORD7, FOGFACTOR, TEXCOORD0, TEXCOORD1); the
+// client's vs_particle consumes its GPU particle vertex format (44-byte emitter buffer +
+// u_Particle* tables), while DNTool's CPU particle simulator produces plain billboard quads.
+constexpr const char* kGameSpriteVS = R"HLSL(
+cbuffer FrameCB : register(b0)
+{
+    float4 uCenterScale;
+    float4 uEyeFocal;
+    float4 uAngles;
+    float4 uViewport;
+    float4 uLightAmbient;
+    float4 uLightDir;
+    float4 uLightDir2;
+};
+
+struct VSIn
+{
+    float3 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+
+struct VSOut
+{
+    float4 pos    : SV_Position;
+    float4 col    : COLOR0;
+    float3 t7     : TEXCOORD7;
+    float4 fog    : FOGFACTOR;
+    float2 uv     : TEXCOORD0;
+    float3 screen : TEXCOORD1;
+};
+
+VSOut VSMain(VSIn i)
+{
+    float3 p = (i.pos - uCenterScale.xyz) * uCenterScale.w - uEyeFocal.xyz;
+    float cosX = uAngles.x, sinX = uAngles.y, cosY = uAngles.z, sinY = uAngles.w;
+    float x1 = p.x * cosY + p.z * sinY;
+    float z1 = -p.x * sinY + p.z * cosY;
+    float y2 = p.y * cosX - z1 * sinX;
+    float z2 = p.y * sinX + z1 * cosX;
+    float focal = uEyeFocal.w;
+    float halfW = max(uViewport.x, 1.0);
+    float halfH = max(uViewport.y, 1.0);
+    float depth = min((z2 - 1.0) / 99999.0, 1.0);
+    VSOut o;
+    o.pos = float4(x1 * focal / halfW, y2 * focal / halfH, depth * z2, z2);
+    o.col = i.col;
+    o.t7 = float3(0.0, 0.0, 0.0);
+    o.fog = float4(0.0, 0.0, 1.0, 0.0);
+    o.uv = i.uv;
+    float ndcX = x1 * focal / (halfW * max(z2, 1e-5));
+    float ndcY = y2 * focal / (halfH * max(z2, 1e-5));
+    o.screen = float3(ndcX * 0.5 + 0.5, 0.5 - ndcY * 0.5, 0.0);
     return o;
 }
 )HLSL";
@@ -450,7 +519,7 @@ struct PSIn
     float4 pos     : SV_Position;
     float2 uv      : TEXCOORD0;
     float4 col     : COLOR0;
-    float3 viewPos : TEXCOORD1;
+    float3 viewPos : TEXCOORD2;
 };
 
 float4 PSMain(PSIn i) : SV_Target
@@ -582,6 +651,8 @@ struct MeshRenderer::Impl {
     // FX (particles / EFF mesh cards / decals) pipeline objects
     ID3D11VertexShader* fx_vs = nullptr;
     ID3D11PixelShader* fx_ps = nullptr;
+    ID3D11VertexShader* game_sprite_vs = nullptr;
+    ID3D11InputLayout* game_sprite_layout = nullptr;
     ID3D11InputLayout* fx_layout = nullptr;
     ID3D11Buffer* fx_cb = nullptr;
     ID3D11Buffer* fx_vb = nullptr;
@@ -590,6 +661,21 @@ struct MeshRenderer::Impl {
     std::unordered_map<std::uint32_t, ID3D11BlendState*> fx_blend_states; // D3D blend cache
     std::unordered_set<std::uint32_t> fx_blend_state_failures;
     std::vector<FxVertex> fx_scratch;
+    std::vector<MeshVertex> game_card_scratch;
+
+    // Game shader pack (resource\sharedeffect\dnshaders2.dat, SHD1): actual client FX shaders.
+    ShaderPackProvider shader_pack_provider;
+    pak::ShaderPack game_pack;
+    bool game_pack_tried = false;
+    bool game_shaders_ready = false;
+    ID3D11VertexShader* game_vs_default = nullptr;
+    ID3D11InputLayout* game_card_layout = nullptr;
+    ID3D11Buffer* game_card_vb = nullptr;
+    UINT game_card_vb_capacity = 0;
+    ID3D11Buffer* game_card_cb = nullptr; // 2208-byte vs_default constant buffer
+    ID3D11Buffer* game_ps_cb = nullptr;   // 1280-byte pixel constant buffer (largest FSH 1168)
+    std::unordered_map<std::string, ID3D11VertexShader*> game_vs;
+    std::unordered_map<std::string, ID3D11PixelShader*> game_ps;
     // Attached runtime (borrowed) + FX pass options/stats
     const EffectSystem* fx_system = nullptr;
     bool show_effects = true;
@@ -682,9 +768,128 @@ struct MeshRenderer::Impl {
         safe_release(fx_layout);
         safe_release(fx_vs);
         safe_release(fx_ps);
+        safe_release(game_sprite_layout);
+        safe_release(game_sprite_vs);
         safe_release(sampler_clamp);
+        release_game_shaders();
         fx_scratch.clear();
         fx_scratch.shrink_to_fit();
+        game_card_scratch.clear();
+        game_card_scratch.shrink_to_fit();
+    }
+
+    void release_game_shaders() {
+        for (auto& kv : game_vs) safe_release(kv.second);
+        for (auto& kv : game_ps) safe_release(kv.second);
+        game_vs.clear();
+        game_ps.clear();
+        safe_release(game_vs_default);
+        safe_release(game_card_layout);
+        safe_release(game_card_vb);
+        game_card_vb_capacity = 0;
+        safe_release(game_card_cb);
+        safe_release(game_ps_cb);
+        game_shaders_ready = false;
+    }
+
+    static std::string lower_name(std::string_view s) {
+        std::string out(s);
+        for (char& c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return out;
+    }
+
+    const pak::ShaderEntry* find_game_entry(std::string_view name) const {
+        const std::string want = lower_name(name);
+        for (const pak::ShaderEntry& e : game_pack.entries) {
+            if (lower_name(e.name) == want) return &e;
+        }
+        return nullptr;
+    }
+
+    ID3D11VertexShader* get_game_vs(const std::string& name) {
+        auto it = game_vs.find(name);
+        if (it != game_vs.end()) return it->second;
+        const pak::ShaderEntry* e = find_game_entry(name + ".bin");
+        if (e == nullptr || !e->hasDxbc() || device == nullptr) return nullptr;
+        ID3D11VertexShader* vs = nullptr;
+        if (FAILED(device->CreateVertexShader(e->dxbc.data(), e->dxbc.size(), nullptr, &vs))) return nullptr;
+        game_vs.emplace(name, vs);
+        return vs;
+    }
+
+    ID3D11PixelShader* get_game_ps(const std::string& name) {
+        auto it = game_ps.find(name);
+        if (it != game_ps.end()) return it->second;
+        const pak::ShaderEntry* e = find_game_entry(name + ".bin");
+        if (e == nullptr || !e->hasDxbc() || device == nullptr) return nullptr;
+        ID3D11PixelShader* ps = nullptr;
+        if (FAILED(device->CreatePixelShader(e->dxbc.data(), e->dxbc.size(), nullptr, &ps))) return nullptr;
+        game_ps.emplace(name, ps);
+        return ps;
+    }
+
+    // Loads resource\sharedeffect\dnshaders2.dat (SHD1, 170 compiled game shaders) through the
+    // provider and creates the vertex/pixel shaders used by the FX pass:
+    //   EFF card shaders selected by SKN fx filename (IDA sub_140BA9B10 mapping):
+    //     Flat.fx -> vs_default + fs_flat; FlatUVScroll.fx -> fs_flatuvscroll;
+    //     DiffuseUVScroll*.fx -> fs_diffuseuvscroll[_rim|tiling...]; Particle.fx -> fs_particle
+    //     (+ fs_particle_bump for bump refraction).
+    void load_game_shaders() {
+        if (game_pack_tried) return;
+        game_pack_tried = true;
+        game_shaders_ready = false;
+        release_game_shaders();
+        if (!shader_pack_provider || device == nullptr) return;
+        std::vector<std::uint8_t> bytes = shader_pack_provider("resource\\sharedeffect\\dnshaders2.dat");
+        if (bytes.empty()) bytes = shader_pack_provider("dnshaders2.dat");
+        if (bytes.empty()) return;
+        std::string err;
+        if (!pak::parseShaderPack(std::span<const std::uint8_t>(bytes.data(), bytes.size()), game_pack, &err)) {
+            game_pack.entries.clear();
+            return;
+        }
+        if (const pak::ShaderEntry* vsdef = find_game_entry("vs_default.bin");
+            vsdef != nullptr && vsdef->hasDxbc()) {
+            if (SUCCEEDED(device->CreateVertexShader(vsdef->dxbc.data(), vsdef->dxbc.size(), nullptr, &game_vs_default))) {
+                const D3D11_INPUT_ELEMENT_DESC elems[] = {
+                    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+                };
+                if (FAILED(device->CreateInputLayout(elems, 5, vsdef->dxbc.data(), vsdef->dxbc.size(),
+                                                     &game_card_layout))) {
+                    safe_release(game_vs_default);
+                    safe_release(game_card_layout);
+                }
+            }
+        }
+        D3D11_BUFFER_DESC bd{};
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.ByteWidth = 2208;
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &game_card_cb))) safe_release(game_card_cb);
+        bd.ByteWidth = 1280;
+        if (FAILED(device->CreateBuffer(&bd, nullptr, &game_ps_cb))) safe_release(game_ps_cb);
+        if (game_ps_cb != nullptr) {
+            std::vector<float> init(1280u / 4u, 0.0f);
+            init[0] = 1.0f / 255.0f;
+            context->UpdateSubresource(game_ps_cb, 0, nullptr, init.data(), 0, 0);
+        }
+        // Pre-create the pixel shaders that the FX pass can select.
+        static const char* const kFxPsNames[] = {
+            "fs_particle", "fs_particle_bump", "fs_flat", "fs_flatuvscroll", "fs_flatuvscrollturbulence",
+            "fs_diffuseuvscroll", "fs_diffuseuvscroll_rim", "fs_diffuseuvscrolltiling",
+            "fs_diffuseuvscrolltiling_rim", "fs_diffuseemissiveuvscroll", "fs_decal", "fs_decal_pointlight",
+        };
+        bool any = false;
+        for (const char* n : kFxPsNames) {
+            if (get_game_ps(n) != nullptr) any = true;
+        }
+        game_shaders_ready = any;
     }
 
     void release_textures() {
@@ -820,7 +1025,7 @@ struct MeshRenderer::Impl {
     }
 
     bool create_texture_from_dds(const std::vector<std::uint8_t>& bytes, ID3D11Texture2D** out_tex,
-                                 ID3D11ShaderResourceView** out_srv) {
+                                 ID3D11ShaderResourceView** out_srv, bool premultiply_alpha = false) {
         *out_tex = nullptr;
         *out_srv = nullptr;
 
@@ -837,15 +1042,40 @@ struct MeshRenderer::Impl {
         if (img.mips.empty() || img.width == 0 || img.height == 0) return false;
         if (img.mips.size() > 16u) return false; // D3D11 max mips for <= 8192 is 14
 
+        // Optional premultiplied-alpha variant (RGB *= A), used for FX batches whose blend
+        // source factor ignores alpha (ONE / SRC_COLOR) so the game fs_particle shader
+        // (tex * vColor) still produces an alpha-masked image.
+        std::vector<std::vector<std::uint8_t>> premul_mips;
+        if (premultiply_alpha) {
+            premul_mips.resize(img.mips.size());
+            for (std::size_t mi = 0; mi < img.mips.size(); ++mi) {
+                const DdsMipLevel& level = img.mips[mi];
+                if (level.width == 0 || level.height == 0 ||
+                    level.rgba.size() < static_cast<std::size_t>(level.width) * level.height * 4u) {
+                    return false;
+                }
+                premul_mips[mi] = level.rgba;
+                std::uint8_t* p = premul_mips[mi].data();
+                const std::size_t px = static_cast<std::size_t>(level.width) * level.height;
+                for (std::size_t i = 0; i < px; ++i) {
+                    const unsigned a = p[i * 4u + 3u];
+                    p[i * 4u + 0u] = static_cast<std::uint8_t>((p[i * 4u + 0u] * a + 127u) / 255u);
+                    p[i * 4u + 1u] = static_cast<std::uint8_t>((p[i * 4u + 1u] * a + 127u) / 255u);
+                    p[i * 4u + 2u] = static_cast<std::uint8_t>((p[i * 4u + 2u] * a + 127u) / 255u);
+                }
+            }
+        }
+
         std::vector<D3D11_SUBRESOURCE_DATA> subs;
         subs.reserve(img.mips.size());
-        for (const DdsMipLevel& level : img.mips) {
+        for (std::size_t mi = 0; mi < img.mips.size(); ++mi) {
+            const DdsMipLevel& level = img.mips[mi];
             if (level.width == 0 || level.height == 0 ||
                 level.rgba.size() < static_cast<std::size_t>(level.width) * level.height * 4u) {
                 return false;
             }
             D3D11_SUBRESOURCE_DATA sd{};
-            sd.pSysMem = level.rgba.data();
+            sd.pSysMem = premultiply_alpha ? premul_mips[mi].data() : level.rgba.data();
             sd.SysMemPitch = level.width * 4u;
             subs.push_back(sd);
         }
@@ -907,17 +1137,19 @@ struct MeshRenderer::Impl {
 
     // FX texture: decoded once from the EffectSystem's provider cache (EffectSystem::texture_bytes)
     // and shared with the scene texture map (keyed by lowercased name).
-    ID3D11ShaderResourceView* resolve_fx_texture(const EffectSystem& fx, const std::string& name) {
+    ID3D11ShaderResourceView* resolve_fx_texture(const EffectSystem& fx, const std::string& name,
+                                                 bool premultiply_alpha = false) {
         const std::string trimmed = trim_ascii(name);
-        const std::string key = lower_ascii(trimmed);
+        std::string key = lower_ascii(trimmed);
+        if (premultiply_alpha) key += "|premul";
         auto it = textures.find(key);
         if (it != textures.end() && it->second.srv != nullptr) return it->second.srv;
         const std::vector<std::uint8_t>& bytes = fx.texture_bytes(trimmed);
         TexEntry entry{};
-        if (!bytes.empty() && create_texture_from_dds(bytes, &entry.tex, &entry.srv)) {
+        if (!bytes.empty() && create_texture_from_dds(bytes, &entry.tex, &entry.srv, premultiply_alpha)) {
             ++loaded_textures;
             // RenderDoc / PIX debug names so captures show which asset each FX draw samples.
-            const std::string dbgName = "FX:" + trimmed;
+            const std::string dbgName = std::string("FX:") + trimmed + (premultiply_alpha ? " (premul)" : "");
             const UINT dbgLen = static_cast<UINT>(std::min<std::size_t>(dbgName.size(), 200));
             entry.tex->SetPrivateData(WKPDID_D3DDebugObjectName, dbgLen, dbgName.c_str());
             entry.srv->SetPrivateData(WKPDID_D3DDebugObjectName, dbgLen, dbgName.c_str());
@@ -999,6 +1231,11 @@ struct MeshRenderer::Impl {
         float scroll_u = 0.0f;
         float scroll_v = 0.0f;
         bool scroll_mask = false;
+        // Game SHD1 shader path (dnshaders2.dat): actual client compiled shaders.
+        bool game = false;           // use game PS; game_card selects vs_default+card VB
+        bool game_card = false;
+        std::string game_ps;         // fs_particle / fs_flat / fs_diffuseuvscroll / ...
+        float col[4] = {1.0f, 1.0f, 1.0f, 1.0f}; // card g_MaterialAmbient / decal color
     };
 
     // Builds FX batches from the EffectSystem snapshot (raw model space), sorts them like the
@@ -1006,13 +1243,13 @@ struct MeshRenderer::Impl {
     // draws them with per-batch D3D blend/alpha flags into the bound offscreen target.
     void draw_fx(ID3D11DeviceContext* ctx, const CameraBasis& b, float ex, float ey, float ez,
                  float focal, float w, float h) {
-        (void)focal;
-        (void)w;
-        (void)h;
         fx_stats = FxRenderStats{};
         if (fx_system == nullptr || !show_effects || fx_vs == nullptr || fx_ps == nullptr) return;
+        if (!game_pack_tried && shader_pack_provider) load_game_shaders();
         const FxFrame& frame = fx_system->frame();
         if (frame.sprites.empty() && frame.meshes.empty()) return;
+        std::vector<MeshVertex>& cardVerts = game_card_scratch;
+        cardVerts.clear();
 
         const float cosX = b.cosX, sinX = b.sinX, cosY = b.cosY, sinY = b.sinY;
         // Camera axes in raw model units (after turntable rotation), same as drawEffects.
@@ -1026,6 +1263,23 @@ struct MeshRenderer::Impl {
             const float pz = (z - center[2]) * norm_scale - ez;
             const float z1 = -px * sinY + pz * cosY;
             return py * sinX + z1 * cosX;
+        };
+        const float halfW = std::max(1.0f, w * 0.5f);
+        const float halfH = std::max(1.0f, h * 0.5f);
+        // CPU equivalent of the built-in FX VS projection, producing NDC for vs_default with
+        // identity u_model/u_modelView/u_proj (clip = NDC, w = 1).
+        const auto project_ndc = [&](float x, float y, float z, float& outX, float& outY, float& outZ) {
+            const float px = (x - center[0]) * norm_scale - ex;
+            const float py = (y - center[1]) * norm_scale - ey;
+            const float pz = (z - center[2]) * norm_scale - ez;
+            const float x1 = px * cosY + pz * sinY;
+            const float z1 = -px * sinY + pz * cosY;
+            const float y2 = py * cosX - z1 * sinX;
+            const float z2 = py * sinX + z1 * cosX;
+            const float invw = 1.0f / std::max(z2, 1e-4f);
+            outX = x1 * focal * invw / halfW;
+            outY = y2 * focal * invw / halfH;
+            outZ = std::min((z2 - 1.0f) / 99999.0f, 1.0f);
         };
 
         std::vector<FxBatch> batches;
@@ -1049,11 +1303,30 @@ struct MeshRenderer::Impl {
 
         for (const FxSprite& s : frame.sprites) {
             if (s.size <= 0.0f) continue;
-            ID3D11ShaderResourceView* srv = resolve_fx_texture(*fx_system, s.tex_name);
+            bool game_sprite = false;
+            bool premul = false;
+            ID3D11ShaderResourceView* srv = nullptr;
+            const char* game_sprite_ps = s.bump ? "fs_particle_bump" : "fs_particle";
+            if (game_shaders_ready && !s.ground && get_game_ps(game_sprite_ps) != nullptr) {
+                // Game fs_particle/fs_particle_bump = texel * vertexColor (no alpha multiply).
+                // For blends whose source factor ignores alpha (ONE / SRC_COLOR) upload a
+                // premultiplied texture and premultiply vertex RGB by vertex alpha, preserving
+                // the alpha-masked result (RenderDoc EID 179, eye_zun_t_fire06_gray).
+                premul = (s.src_blend == 1 || s.src_blend == 2);
+                srv = resolve_fx_texture(*fx_system, s.tex_name, premul);
+                if (srv != nullptr) game_sprite = true;
+            }
+            if (!game_sprite) {
+                srv = resolve_fx_texture(*fx_system, s.tex_name);
+            }
             if (srv == nullptr) {
                 ++fx_stats.skipped_missing_textures;
                 continue;
             }
+            const float vr = (game_sprite && premul) ? s.r * s.a : s.r;
+            const float vg = (game_sprite && premul) ? s.g * s.a : s.g;
+            const float vb = (game_sprite && premul) ? s.b * s.a : s.b;
+            const float va = s.a;
             const float cs = std::cos(s.rot), sn = std::sin(s.rot);
             float brx, bry, brz, bux, buy, buz;
             if (s.y_billboard) {
@@ -1082,17 +1355,20 @@ struct MeshRenderer::Impl {
             batch.first_vertex = static_cast<UINT>(verts.size());
             batch.vertex_count = 6;
             // c0/c2 = bottom edge (v=1), c1/c3 = top edge (v=0) matching Particle.fx UV table.
-            push_vert(x0, y0, z0, 0.0f, 1.0f, s.r, s.g, s.b, s.a);
-            push_vert(x1, y1, z1, 1.0f, 1.0f, s.r, s.g, s.b, s.a);
-            push_vert(x2, y2, z2, 0.0f, 0.0f, s.r, s.g, s.b, s.a);
-            push_vert(x2, y2, z2, 0.0f, 0.0f, s.r, s.g, s.b, s.a);
-            push_vert(x1, y1, z1, 1.0f, 1.0f, s.r, s.g, s.b, s.a);
-            push_vert(x3, y3, z3, 1.0f, 0.0f, s.r, s.g, s.b, s.a);
+            push_vert(x0, y0, z0, 0.0f, 1.0f, vr, vg, vb, va);
+            push_vert(x1, y1, z1, 1.0f, 1.0f, vr, vg, vb, va);
+            push_vert(x2, y2, z2, 0.0f, 0.0f, vr, vg, vb, va);
+            push_vert(x2, y2, z2, 0.0f, 0.0f, vr, vg, vb, va);
+            push_vert(x1, y1, z1, 1.0f, 1.0f, vr, vg, vb, va);
+            push_vert(x3, y3, z3, 1.0f, 0.0f, vr, vg, vb, va);
             batch.srv = srv;
             batch.blend_op = s.blend_op;
             batch.src_blend = s.src_blend;
             batch.dst_blend = s.dst_blend;
-            batch.alpha_modulate = (s.src_blend == 1 || s.src_blend == 2);
+            batch.game = game_sprite;
+            batch.game_card = false;
+            if (game_sprite) batch.game_ps = game_sprite_ps;
+            batch.alpha_modulate = !game_sprite && (s.src_blend == 1 || s.src_blend == 2);
             batch.wrap_clamp = true;
             batch.bump = s.bump;
             batch.particle = true;
@@ -1115,10 +1391,34 @@ struct MeshRenderer::Impl {
                     ++fx_stats.skipped_missing_textures;
                     continue;
                 }
-                FxBatch batch;
-                batch.first_vertex = static_cast<UINT>(verts.size());
-                batch.vertex_count = static_cast<UINT>(nv);
                 const float cr = d.r * sm.dr, cg = d.g * sm.dg, cb = d.b * sm.db, ca = d.a * sm.da;
+                const std::string fx_low = lower_ascii(sm.fx_name);
+                // Select the client pixel shader for this SKN material (IDA sub_140BA9B10
+                // maps Flat.fx -> fs_flat, FlatUVScroll.fx -> fs_flatuvscroll,
+                // DiffuseUVScroll[.Tiling].fx -> fs_diffuseuvscroll[tiling]; cards use
+                // vs_default). Unsupported variants keep the built-in fallback shader.
+                std::string game_ps_name;
+                if (game_shaders_ready && game_vs_default != nullptr && game_card_layout != nullptr &&
+                    game_card_cb != nullptr && game_ps_cb != nullptr) {
+                    if (fx_low.find("flatuvscrollturbulence") != std::string::npos) {
+                        game_ps_name.clear();
+                    } else if (fx_low.find("flatuvscroll") != std::string::npos) {
+                        game_ps_name = "fs_flatuvscroll";
+                    } else if (fx_low.find("diffuseemissiveuvscroll") != std::string::npos) {
+                        game_ps_name.clear();
+                    } else if (fx_low.find("diffuseuvscroll") != std::string::npos) {
+                        const bool tiling = fx_low.find("tiling") != std::string::npos;
+                        const bool rim = fx_low.find("rim") != std::string::npos;
+                        if (!rim) game_ps_name = tiling ? "fs_diffuseuvscrolltiling" : "fs_diffuseuvscroll";
+                    } else {
+                        game_ps_name = "fs_flat";
+                    }
+                    if (!game_ps_name.empty() && get_game_ps(game_ps_name) == nullptr) game_ps_name.clear();
+                }
+                const bool use_game_card = !game_ps_name.empty();
+                FxBatch batch;
+                batch.first_vertex = static_cast<UINT>(use_game_card ? cardVerts.size() : verts.size());
+                batch.vertex_count = static_cast<UINT>(nv);
                 float sx_dep = 0.0f, sy_dep = 0.0f, sz_dep = 0.0f;
                 for (std::size_t i = 0; i < nv; ++i) {
                     const float lx = sm.pos[i * 3 + 0], ly = sm.pos[i * 3 + 1], lz = sm.pos[i * 3 + 2];
@@ -1136,7 +1436,16 @@ struct MeshRenderer::Impl {
                         wy = bm[3] * lx + bm[4] * ly + bm[5] * lz + d.ty;
                         wz = bm[6] * lx + bm[7] * ly + bm[8] * lz + d.tz;
                     }
-                    push_vert(wx, wy, wz, sm.uv[i * 2 + 0], sm.uv[i * 2 + 1], cr, cg, cb, ca);
+                    if (use_game_card) {
+                        MeshVertex cv{};
+                        project_ndc(wx, wy, wz, cv.pos[0], cv.pos[1], cv.pos[2]);
+                        cv.nrm[0] = 0.0f; cv.nrm[1] = 1.0f; cv.nrm[2] = 0.0f;
+                        cv.uv[0] = sm.uv[i * 2 + 0];
+                        cv.uv[1] = sm.uv[i * 2 + 1];
+                        cardVerts.push_back(cv);
+                    } else {
+                        push_vert(wx, wy, wz, sm.uv[i * 2 + 0], sm.uv[i * 2 + 1], cr, cg, cb, ca);
+                    }
                     sx_dep += wx;
                     sy_dep += wy;
                     sz_dep += wz;
@@ -1145,16 +1454,31 @@ struct MeshRenderer::Impl {
                 batch.blend_op = d.blend_op;
                 batch.src_blend = d.src_blend;
                 batch.dst_blend = d.dst_blend;
-                batch.lit = sm.lit;
-                batch.alpha_test = true; // EFF mesh cards: game alpha ref is 1/255 (see FX shader)
                 batch.wrap_clamp = d.tiling_mode; // reference: tilingMode ? CLAMP : REPEAT
-                batch.premultiply = (d.blend_op == 0 && d.src_blend == 1 && d.dst_blend == 5);
-                batch.alpha_modulate = (d.src_blend == 1 || d.src_blend == 2);
-                batch.scroll_mask = sm.scroll_mask;
+                batch.scroll_mask = sm.scroll_mask || fx_low.find("flatuvscroll") != std::string::npos;
                 batch.scroll_u = sm.scroll_u;
                 batch.scroll_v = sm.scroll_v;
-                if (sm.scroll_mask && !sm.mask_tex_name.empty()) {
+                if (batch.scroll_mask && !sm.mask_tex_name.empty()) {
                     batch.mask_srv = resolve_fx_texture(*fx_system, sm.mask_tex_name);
+                }
+                if (use_game_card) {
+                    batch.game = true;
+                    batch.game_card = true;
+                    batch.game_ps = game_ps_name;
+                    batch.col[0] = cr; batch.col[1] = cg; batch.col[2] = cb; batch.col[3] = ca;
+                    batch.lit = false;
+                    batch.alpha_test = true;
+                    batch.premultiply = false;
+                    batch.alpha_modulate = false;
+                } else {
+                    batch.lit = sm.lit;
+                    batch.alpha_test = true; // EFF mesh cards: game alpha ref is 1/255 (see FX shader)
+                    batch.premultiply = (d.blend_op == 0 && d.src_blend == 1 && d.dst_blend == 5);
+                    // Game PS 102666/102994 output tex * elementColor directly (no rgb *= alpha):
+                    // SRC_COLOR blends rely on the full RGB while the element alpha only drives the
+                    // destination factor (e.g. jw_icewave_big_g_03 elem0 src=SRCCOLOR dst=SRCALPHA
+                    // with alpha 0.002..0.005; multiplying rgb by alpha turned the ring black).
+                    batch.alpha_modulate = false;
                 }
                 batch.depth = view_depth(sx_dep / static_cast<float>(nv), sy_dep / static_cast<float>(nv),
                                          sz_dep / static_cast<float>(nv));
@@ -1171,47 +1495,131 @@ struct MeshRenderer::Impl {
         });
 
         const UINT total_verts = static_cast<UINT>(verts.size());
-        if (total_verts == 0) return;
-        if (fx_vb == nullptr || fx_vb_capacity < total_verts) {
-            safe_release(fx_vb);
-            const UINT cap = std::max<UINT>(total_verts, fx_vb_capacity ? fx_vb_capacity * 2u : 4096u);
-            D3D11_BUFFER_DESC bd{};
-            bd.ByteWidth = cap * sizeof(FxVertex);
-            bd.Usage = D3D11_USAGE_DYNAMIC;
-            bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            const HRESULT hr = device->CreateBuffer(&bd, nullptr, &fx_vb);
-            if (FAILED(hr)) {
-                fx_vb = nullptr;
-                fx_vb_capacity = 0;
-                error = hr_string("CreateBuffer(fx vertex)", hr);
+        const UINT total_cards = static_cast<UINT>(cardVerts.size());
+        if (total_verts == 0 && total_cards == 0) return;
+        if (total_verts > 0) {
+            if (fx_vb == nullptr || fx_vb_capacity < total_verts) {
+                safe_release(fx_vb);
+                const UINT cap = std::max<UINT>(total_verts, fx_vb_capacity ? fx_vb_capacity * 2u : 4096u);
+                D3D11_BUFFER_DESC bd{};
+                bd.ByteWidth = cap * sizeof(FxVertex);
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                const HRESULT hr = device->CreateBuffer(&bd, nullptr, &fx_vb);
+                if (FAILED(hr)) {
+                    fx_vb = nullptr;
+                    fx_vb_capacity = 0;
+                    error = hr_string("CreateBuffer(fx vertex)", hr);
+                    return;
+                }
+                fx_vb_capacity = cap;
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr = context->Map(fx_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            if (FAILED(hr) || mapped.pData == nullptr) {
+                error = hr_string("Map(fx vertex buffer)", hr);
                 return;
             }
-            fx_vb_capacity = cap;
+            std::memcpy(mapped.pData, verts.data(), verts.size() * sizeof(FxVertex));
+            context->Unmap(fx_vb, 0);
         }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = context->Map(fx_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (FAILED(hr) || mapped.pData == nullptr) {
-            error = hr_string("Map(fx vertex buffer)", hr);
-            return;
+        if (total_cards > 0) {
+            if (game_card_vb == nullptr || game_card_vb_capacity < total_cards) {
+                safe_release(game_card_vb);
+                const UINT cap = std::max<UINT>(total_cards, game_card_vb_capacity ? game_card_vb_capacity * 2u : 1024u);
+                D3D11_BUFFER_DESC bd{};
+                bd.ByteWidth = cap * sizeof(MeshVertex);
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                const HRESULT hr = device->CreateBuffer(&bd, nullptr, &game_card_vb);
+                if (FAILED(hr)) {
+                    safe_release(game_card_vb);
+                    game_card_vb_capacity = 0;
+                    error = hr_string("CreateBuffer(game card vb)", hr);
+                    return;
+                }
+                game_card_vb_capacity = cap;
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr = context->Map(game_card_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            if (FAILED(hr) || mapped.pData == nullptr) {
+                error = hr_string("Map(game card vb)", hr);
+                return;
+            }
+            std::memcpy(mapped.pData, cardVerts.data(), cardVerts.size() * sizeof(MeshVertex));
+            context->Unmap(game_card_vb, 0);
         }
-        std::memcpy(mapped.pData, verts.data(), verts.size() * sizeof(FxVertex));
-        context->Unmap(fx_vb, 0);
 
-        ctx->IASetInputLayout(fx_layout);
+        // vs_default constant buffer: identity u_proj / u_model / u_modelView (vertices are
+        // already in NDC); u_FogFactor makes the vertex fog factor 1 so the game card shaders
+        // output their lit/textured color without fog blending.
+        bool have_game_cards = false;
+        for (const FxBatch& b : batches) {
+            if (b.game_card) { have_game_cards = true; break; }
+        }
+        if (have_game_cards && game_card_cb != nullptr) {
+            std::vector<float> cbuf(2208u / 4u, 0.0f);
+            auto set_identity = [&](int row) {
+                cbuf[static_cast<std::size_t>(row * 4 + 0)] = 1.0f;
+                cbuf[static_cast<std::size_t>(row * 4 + 5)] = 1.0f;
+                cbuf[static_cast<std::size_t>(row * 4 + 10)] = 1.0f;
+                cbuf[static_cast<std::size_t>(row * 4 + 15)] = 1.0f;
+            };
+            set_identity(0);   // u_proj
+            set_identity(4);   // u_model (first 4x4)
+            set_identity(132); // u_modelView
+            cbuf[136 * 4 + 0] = 0.0f; cbuf[136 * 4 + 1] = 1.0f; cbuf[136 * 4 + 2] = 0.0f; cbuf[136 * 4 + 3] = 10000.0f;
+            cbuf[137 * 4 + 0] = 1.0f; cbuf[137 * 4 + 1] = 1.0f; cbuf[137 * 4 + 2] = 2000.0f; cbuf[137 * 4 + 3] = 0.0f;
+            context->UpdateSubresource(game_card_cb, 0, nullptr, cbuf.data(), 0, 0);
+        }
+
+        const float timeSec = frame.clock_frame / EffectSystem::kFps;
+        std::vector<float> psbuf(1280u / 4u, 0.0f);
+        auto upload_game_ps_cb = [&](const FxBatch& batch) {
+            std::fill(psbuf.begin(), psbuf.end(), 0.0f);
+            auto row = [&](int r) { return psbuf.data() + static_cast<std::size_t>(r) * 4u; };
+            row(0)[0] = 1.0f / 255.0f; // u_alphaRef4
+            if (batch.game_ps == "fs_flat") {
+                auto c = row(1); // g_MaterialAmbient
+                c[0] = batch.col[0]; c[1] = batch.col[1]; c[2] = batch.col[2]; c[3] = batch.col[3];
+            } else if (batch.game_ps == "fs_flatuvscroll") {
+                row(1)[0] = timeSec; // u_Time
+                auto c = row(2);     // g_MaterialAmbient
+                c[0] = batch.col[0]; c[1] = batch.col[1]; c[2] = batch.col[2]; c[3] = batch.col[3];
+                auto s = row(3);     // u_ScrollInfo
+                s[0] = batch.scroll_u; s[1] = batch.scroll_v;
+            } else if (batch.game_ps == "fs_diffuseuvscroll") {
+                row(1)[0] = timeSec; // u_Time
+                auto fog = row(2); fog[0] = 1.0f; fog[1] = 1.0f; fog[2] = 1.0f; fog[3] = 1.0f;
+                row(3)[0] = 1.0f; row(4)[1] = 1.0f; row(5)[2] = 1.0f; row(6)[3] = 1.0f; // cascade 0 matrix
+                reinterpret_cast<int*>(row(19))[0] = 1; // g_NumCascade
+                reinterpret_cast<int*>(row(19))[1] = 1; // g_CascadeSize
+                auto cascFar = row(20); cascFar[0] = 1.0f; cascFar[1] = 1.0f; cascFar[2] = 1.0f;
+                auto bias = row(21); bias[0] = 0.0002f; bias[1] = 0.0005f; bias[2] = 0.001f;
+                auto amb = row(25); amb[0] = 1.0f; amb[1] = 1.0f; amb[2] = 1.0f; amb[3] = 1.0f;
+                auto bright = row(26); bright[0] = 1.0f; bright[1] = 0.25f; bright[2] = 1.0f;
+                // row27 u_LightCount = 0, row33 g_DirLightDiffuse = 0, row69 g_MaterialDiffuse = 0
+                auto mat = row(68); mat[0] = batch.col[0]; mat[1] = batch.col[1]; mat[2] = batch.col[2]; mat[3] = batch.col[3];
+                auto scroll = row(70); scroll[0] = batch.scroll_u; scroll[1] = batch.scroll_v;
+            } else if (batch.game_ps == "fs_diffuseuvscrolltiling") {
+                auto fog = row(1); fog[0] = 1.0f; fog[1] = 1.0f; fog[2] = 1.0f; fog[3] = 1.0f;
+                row(2)[0] = 1.0f; row(3)[1] = 1.0f; row(4)[2] = 1.0f; row(5)[3] = 1.0f;
+                reinterpret_cast<int*>(row(18))[0] = 1;
+                reinterpret_cast<int*>(row(18))[1] = 1;
+                auto cascFar = row(19); cascFar[0] = 1.0f; cascFar[1] = 1.0f; cascFar[2] = 1.0f;
+                auto bias = row(20); bias[0] = 0.0002f; bias[1] = 0.0005f; bias[2] = 0.001f;
+                auto amb = row(24); amb[0] = 1.0f; amb[1] = 1.0f; amb[2] = 1.0f; amb[3] = 1.0f;
+                auto bright = row(25); bright[0] = 1.0f; bright[1] = 0.25f; bright[2] = 1.0f;
+                auto mat = row(67); mat[0] = batch.col[0]; mat[1] = batch.col[1]; mat[2] = batch.col[2]; mat[3] = batch.col[3];
+                auto scroll = row(69); scroll[0] = batch.scroll_u; scroll[1] = batch.scroll_v; scroll[2] = 0.0f; scroll[3] = timeSec;
+            }
+            // fs_particle / fs_particle_bump only need row 0 (u_alphaRef4).
+            context->UpdateSubresource(game_ps_cb, 0, nullptr, psbuf.data(), 0, 0);
+        };
+
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->VSSetShader(fx_vs, nullptr, 0);
-        ctx->PSSetShader(fx_ps, nullptr, 0);
-        ID3D11Buffer* cbs[1] = {frame_cb};
-        ctx->VSSetConstantBuffers(0, 1, cbs);
-        ctx->PSSetConstantBuffers(0, 1, cbs);
-        ctx->PSSetConstantBuffers(2, 1, &fx_cb);
-        ID3D11SamplerState* samplers[2] = {sampler, sampler_clamp};
-        ctx->PSSetSamplers(0, 2, samplers);
-        ID3D11Buffer* vb = fx_vb;
-        const UINT stride = sizeof(FxVertex);
-        const UINT offset = 0;
-        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
         ctx->RSSetState(rs_solid); // FX are always two-sided solid (never wireframe)
         ctx->OMSetDepthStencilState(ds_ro, 0); // depth-tested against scene, no depth writes
         const float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -1223,7 +1631,7 @@ struct MeshRenderer::Impl {
         cb.light_dir[1] = -0.55f / 0.996f;
         cb.light_dir[2] = -0.75f / 0.996f;
         cb.light_dir[3] = 0.0f;
-        cb.params2[2] = 1.0f; // FX alpha ref = 1/255 (game client), see FX shader comment
+        cb.params2[2] = 1.0f; // FX alpha ref = 1/255 (game client see FS cb row0)
 
         bool bump_started = false;
         for (const FxBatch& batch : batches) {
@@ -1232,31 +1640,104 @@ struct MeshRenderer::Impl {
                 bump_started = true;
                 if (fx_backbuffer_tex != nullptr && fx_backbuffer_srv != nullptr) {
                     ctx->CopyResource(fx_backbuffer_tex, color_tex);
-                    ID3D11ShaderResourceView* srvs[2] = {batch.srv, fx_backbuffer_srv};
-                    ctx->PSSetShaderResources(0, 2, srvs);
+                }
+            }
+            if (batch.game) {
+                upload_game_ps_cb(batch);
+                if (batch.game_card) {
+                    ctx->IASetInputLayout(game_card_layout);
+                    ctx->VSSetShader(game_vs_default, nullptr, 0);
+                    ID3D11PixelShader* gps = get_game_ps(batch.game_ps);
+                    ctx->PSSetShader(gps, nullptr, 0);
+                    ID3D11Buffer* vb = game_card_vb;
+                    const UINT stride = sizeof(MeshVertex);
+                    const UINT offset = 0;
+                    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                    ID3D11Buffer* vcb[1] = {game_card_cb};
+                    ctx->VSSetConstantBuffers(0, 1, vcb);
+                    ID3D11Buffer* pcb[1] = {game_ps_cb};
+                    ctx->PSSetConstantBuffers(0, 1, pcb);
+                    ctx->PSSetShaderResources(0, 1, &batch.srv);
+                    ID3D11ShaderResourceView* white = white_srv;
+                    ctx->PSSetShaderResources(6, 1, &white);
+                    ID3D11ShaderResourceView* mask =
+                        (batch.scroll_mask && batch.mask_srv != nullptr) ? batch.mask_srv : white_srv;
+                    ctx->PSSetShaderResources(7, 1, &mask);
+                    ctx->PSSetShaderResources(15, 1, &white);
+                    ID3D11SamplerState* s0 = batch.wrap_clamp ? sampler_clamp : sampler;
+                    ctx->PSSetSamplers(0, 1, &s0);
+                    ctx->PSSetSamplers(6, 1, &sampler_clamp);
+                    ctx->PSSetSamplers(7, 1, &sampler_clamp);
+                    ctx->PSSetSamplers(15, 1, &sampler);
+                } else {
+                    ctx->IASetInputLayout(game_sprite_layout);
+                    ctx->VSSetShader(game_sprite_vs, nullptr, 0);
+                    ID3D11PixelShader* gps = get_game_ps(batch.game_ps);
+                    ctx->PSSetShader(gps, nullptr, 0);
+                    ID3D11Buffer* vb = fx_vb;
+                    const UINT stride = sizeof(FxVertex);
+                    const UINT offset = 0;
+                    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                    ID3D11Buffer* vcb[1] = {frame_cb};
+                    ctx->VSSetConstantBuffers(0, 1, vcb);
+                    ID3D11Buffer* pcb[1] = {game_ps_cb};
+                    ctx->PSSetConstantBuffers(0, 1, pcb);
+                    ctx->PSSetShaderResources(0, 1, &batch.srv);
+                    if (batch.game_ps == "fs_particle_bump") {
+                        ID3D11ShaderResourceView* bb =
+                            fx_backbuffer_srv != nullptr ? fx_backbuffer_srv : white_srv;
+                        ctx->PSSetShaderResources(12, 1, &bb);
+                        ctx->PSSetSamplers(0, 1, &sampler_clamp);
+                        ctx->PSSetSamplers(12, 1, &sampler_clamp);
+                    } else {
+                        ID3D11ShaderResourceView* nullbb = nullptr;
+                        ctx->PSSetShaderResources(12, 1, &nullbb);
+                        ctx->PSSetSamplers(0, 1, &sampler_clamp);
+                    }
+                }
+            } else {
+                // Built-in FX shader (fallback when dnshaders2.dat is unavailable, ground decals
+                // and unsupported SKN shader variants).
+                ctx->IASetInputLayout(fx_layout);
+                ctx->VSSetShader(fx_vs, nullptr, 0);
+                ctx->PSSetShader(fx_ps, nullptr, 0);
+                ID3D11Buffer* cbs[1] = {frame_cb};
+                ctx->VSSetConstantBuffers(0, 1, cbs);
+                ctx->PSSetConstantBuffers(0, 1, cbs);
+                ctx->PSSetConstantBuffers(2, 1, &fx_cb);
+                ID3D11SamplerState* samplers[2] = {sampler, sampler_clamp};
+                ctx->PSSetSamplers(0, 2, samplers);
+                ID3D11Buffer* vb = fx_vb;
+                const UINT stride = sizeof(FxVertex);
+                const UINT offset = 0;
+                ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+                if (batch.bump) {
+                    if (fx_backbuffer_srv != nullptr) {
+                        ID3D11ShaderResourceView* srvs[2] = {batch.srv, fx_backbuffer_srv};
+                        ctx->PSSetShaderResources(0, 2, srvs);
+                    } else {
+                        ctx->PSSetShaderResources(0, 1, &batch.srv);
+                    }
                 } else {
                     ctx->PSSetShaderResources(0, 1, &batch.srv);
                 }
-            } else {
-                ctx->PSSetShaderResources(0, 1, &batch.srv);
+                ID3D11ShaderResourceView* maskSrv =
+                    (batch.scroll_mask && batch.mask_srv != nullptr) ? batch.mask_srv : white_srv;
+                ctx->PSSetShaderResources(2, 1, &maskSrv);
+                cb.params[0] = 1.0f; // useTex
+                cb.params[1] = batch.bump ? 1.0f : 0.0f;
+                cb.params[2] = batch.lit ? 1.0f : 0.0f;
+                cb.params[3] = batch.premultiply ? 1.0f : 0.0f;
+                cb.params2[0] = batch.alpha_test ? 1.0f : 0.0f;
+                cb.params2[1] = batch.alpha_modulate ? 1.0f : 0.0f;
+                cb.scroll[0] = batch.scroll_u;
+                cb.scroll[1] = batch.scroll_v;
+                cb.scroll[2] = timeSec;
+                cb.scroll[3] = batch.scroll_mask ? 1.0f : 0.0f;
+                ctx->UpdateSubresource(fx_cb, 0, nullptr, &cb, 0, 0);
+                ID3D11SamplerState* samp = batch.wrap_clamp ? sampler_clamp : sampler;
+                ctx->PSSetSamplers(0, 1, &samp);
             }
-            ID3D11ShaderResourceView* maskSrv =
-                (batch.scroll_mask && batch.mask_srv != nullptr) ? batch.mask_srv : white_srv;
-            ctx->PSSetShaderResources(2, 1, &maskSrv);
-            cb.params[0] = 1.0f; // useTex
-            cb.params[1] = batch.bump ? 1.0f : 0.0f;
-            cb.params[2] = batch.lit ? 1.0f : 0.0f;
-            cb.params[3] = batch.premultiply ? 1.0f : 0.0f;
-            cb.params2[0] = batch.alpha_test ? 1.0f : 0.0f;
-            cb.params2[1] = batch.alpha_modulate ? 1.0f : 0.0f;
-            cb.scroll[0] = batch.scroll_u;
-            cb.scroll[1] = batch.scroll_v;
-            cb.scroll[2] = frame.clock_frame / EffectSystem::kFps;
-            cb.scroll[3] = batch.scroll_mask ? 1.0f : 0.0f;
-            ctx->UpdateSubresource(fx_cb, 0, nullptr, &cb, 0, 0);
-
-            ID3D11SamplerState* samp = batch.wrap_clamp ? sampler_clamp : sampler;
-            ctx->PSSetSamplers(0, 1, &samp);
             ID3D11BlendState* bs = get_fx_blend(batch.blend_op, batch.src_blend, batch.dst_blend);
             if (fx_blend_state_failures.count(fx_blend_key(batch.blend_op, batch.src_blend, batch.dst_blend)) != 0) {
                 ++fx_stats.blend_state_failures;
@@ -1274,11 +1755,11 @@ struct MeshRenderer::Impl {
                 ++fx_stats.mesh_cards;
             }
         }
-        // Restore slot 0 sampler (wrap) and unbind the back-buffer slot; render() cleanup unbinds
+        // Restore slot 0 sampler (wrap) and unbind auxiliary SRV slots; render() cleanup unbinds
         // shaders / SRVs / constant buffers afterwards.
         ctx->PSSetSamplers(0, 1, &sampler);
-        ID3D11ShaderResourceView* null_ts[2] = {nullptr, nullptr};
-        ctx->PSSetShaderResources(1, 2, &null_ts[0]);
+        ID3D11ShaderResourceView* null_ts[16] = {};
+        ctx->PSSetShaderResources(0, 16, null_ts);
     }
 
     void build_grid() {
@@ -1402,6 +1883,7 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
     ID3DBlob* grid_ps_blob = nullptr;
     ID3DBlob* fx_vs_blob = nullptr;
     ID3DBlob* fx_ps_blob = nullptr;
+    ID3DBlob* game_sprite_vs_blob = nullptr;
     const auto release_blobs = [&]() {
         safe_release(mesh_vs_blob);
         safe_release(mesh_ps_blob);
@@ -1409,6 +1891,7 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         safe_release(grid_ps_blob);
         safe_release(fx_vs_blob);
         safe_release(fx_ps_blob);
+        safe_release(game_sprite_vs_blob);
     };
     const auto fail_blobs = [&](const std::string& msg) {
         release_blobs();
@@ -1456,10 +1939,15 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
 
         // --- FX (particles / EFF mesh cards / decals) pipeline --------------------------------
         if (!compile_shader(kFxVS, "VSMain", "vs_5_0", &fx_vs_blob, err)) return fail_blobs("fx VS: " + err);
+        if (!compile_shader(kGameSpriteVS, "VSMain", "vs_5_0", &game_sprite_vs_blob, err))
+            return fail_blobs("game sprite VS: " + err);
         if (!compile_shader(kFxPS, "PSMain", "ps_5_0", &fx_ps_blob, err)) return fail_blobs("fx PS: " + err);
         hr = device->CreateVertexShader(fx_vs_blob->GetBufferPointer(), fx_vs_blob->GetBufferSize(), nullptr,
                                         &m.fx_vs);
         if (FAILED(hr)) return fail_blobs(hr_string("CreateVertexShader(fx)", hr));
+        hr = device->CreateVertexShader(game_sprite_vs_blob->GetBufferPointer(), game_sprite_vs_blob->GetBufferSize(),
+                                        nullptr, &m.game_sprite_vs);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreateVertexShader(game sprite)", hr));
         hr = device->CreatePixelShader(fx_ps_blob->GetBufferPointer(), fx_ps_blob->GetBufferSize(), nullptr,
                                        &m.fx_ps);
         if (FAILED(hr)) return fail_blobs(hr_string("CreatePixelShader(fx)", hr));
@@ -1471,6 +1959,9 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         hr = device->CreateInputLayout(fx_elems, 3, fx_vs_blob->GetBufferPointer(), fx_vs_blob->GetBufferSize(),
                                        &m.fx_layout);
         if (FAILED(hr)) return fail_blobs(hr_string("CreateInputLayout(fx)", hr));
+        hr = device->CreateInputLayout(fx_elems, 3, game_sprite_vs_blob->GetBufferPointer(),
+                                       game_sprite_vs_blob->GetBufferSize(), &m.game_sprite_layout);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreateInputLayout(game sprite)", hr));
         release_blobs();
     }
 
@@ -1575,8 +2066,27 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         if (FAILED(hr)) return fail_blobs(hr_string("CreateShaderResourceView(white)", hr));
     }
 
+    m.game_pack_tried = false;
+    m.load_game_shaders();
     m.initialized = true;
     return true;
+}
+
+void MeshRenderer::set_shader_pack_provider(ShaderPackProvider provider) {
+    Impl& m = *impl_;
+    m.shader_pack_provider = std::move(provider);
+    if (m.initialized) {
+        m.game_pack_tried = false;
+        m.load_game_shaders();
+    } else {
+        m.game_pack_tried = false;
+    }
+}
+
+bool MeshRenderer::using_game_fx_shaders() const {
+    const Impl& m = *impl_;
+    return m.game_shaders_ready && m.game_vs_default != nullptr && m.game_card_layout != nullptr &&
+           m.game_card_cb != nullptr && m.game_ps_cb != nullptr;
 }
 
 bool MeshRenderer::resize(int width, int height) {
@@ -2072,8 +2582,8 @@ void MeshRenderer::render(const Camera& camera) {
     // --- Leave state safe for ImGui's DX11 backend: unbind our targets and resources ---------
     ID3D11RenderTargetView* null_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
-    ID3D11ShaderResourceView* null_srvs[2] = {nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 2, null_srvs);
+    ID3D11ShaderResourceView* null_srvs[16] = {};
+    ctx->PSSetShaderResources(0, 16, null_srvs);
     ctx->IASetInputLayout(nullptr);
     ctx->VSSetShader(nullptr, nullptr, 0);
     ctx->PSSetShader(nullptr, nullptr, 0);

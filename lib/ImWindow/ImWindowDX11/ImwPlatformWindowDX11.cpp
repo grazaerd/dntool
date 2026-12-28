@@ -7,6 +7,13 @@
 #include <d3dcommon.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dxgi.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
+
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
 
 struct VERTEX_CONSTANT_BUFFER
 {
@@ -130,6 +137,23 @@ ImwPlatformWindowDX11::ImwPlatformWindowDX11(EPlatformWindowType eType, bool bCr
 	: ImwPlatformWindowEasyWindow(eType, bCreateState)
 	, m_pDXGISwapChain(NULL)
 	, m_pDX11RenderTargetView(NULL)
+	, m_bCompositionSwapChain(false)
+	, m_bSynchronousResizePresent(false)
+	, m_bHasRenderedOnce(false)
+	, m_bInBeforeResize(false)
+	, m_bClipDirty(false)
+	, m_bPendingDeferredResize(false)
+	, m_iPendingWidth(0)
+	, m_iPendingHeight(0)
+	, m_iSwapChainWidth(0)
+	, m_iSwapChainHeight(0)
+	, m_iClientWidth(0)
+	, m_iClientHeight(0)
+	, m_iClipWidth(0)
+	, m_iClipHeight(0)
+	, m_pDCompDevice(NULL)
+	, m_pDCompTarget(NULL)
+	, m_pDCompVisual(NULL)
 	// Shared
 	, m_pDXGIFactory( NULL )
 	, m_pDX11Device( NULL )
@@ -166,6 +190,10 @@ ImwPlatformWindowDX11::~ImwPlatformWindowDX11()
 		ImwSafeRelease(m_pDX11BlendState);
 		ImwSafeRelease(m_pDX11RasterizerState);
 	}
+
+	ImwSafeRelease(m_pDCompVisual);
+	ImwSafeRelease(m_pDCompTarget);
+	ImwSafeRelease(m_pDCompDevice);
 
 	ImwSafeRelease(m_pDXGISwapChain);
 	ImwSafeRelease(m_pDX11RenderTargetView);
@@ -315,54 +343,15 @@ bool ImwPlatformWindowDX11::Init(ImwPlatformWindow* pMain)
 			m_pDX11RasterizerState = pMainWindowDX11->m_pDX11RasterizerState;
 		}
 
-		DXGI_SWAP_CHAIN_DESC oSwapChainDesc;
-		ZeroMemory(&oSwapChainDesc, sizeof(DXGI_SWAP_CHAIN_DESC));
-		oSwapChainDesc.BufferCount = 1;
-		oSwapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-		oSwapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-		oSwapChainDesc.OutputWindow = (HWND)m_pWindow->GetHandle();
-		oSwapChainDesc.SampleDesc.Count = 1;
-		oSwapChainDesc.Windowed = true;
-
-		iResult = m_pDXGIFactory->CreateSwapChain(m_pDX11Device, &oSwapChainDesc, &m_pDXGISwapChain);
-
-		if (FAILED(iResult))
+		if (!CreateSwapChain())
 		{
-			char pErrorMessage[1024];
-			FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, iResult, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&pErrorMessage, 1024, NULL);
-			MessageBox(NULL, pErrorMessage, TEXT("Error: Can't create swap chain"), MB_ICONERROR | MB_OK);
+			MessageBox(NULL, "Error: Can't create swap chain", TEXT("Error : Can't create swap chain"), MB_ICONERROR | MB_OK);
 			return false;
 		}
 
-		iResult = m_pDXGIFactory->MakeWindowAssociation((HWND)m_pWindow->GetHandle(), DXGI_MWA_NO_ALT_ENTER);
-
-		if (FAILED(iResult))
+		if (!CreateRenderTargetView())
 		{
-			char pErrorMessage[1024];
-			FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, iResult, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&pErrorMessage, 1024, NULL);
-			MessageBox(NULL, pErrorMessage, TEXT("Error : DXGI MakeWindowAssociation failed!"), MB_ICONERROR | MB_OK);
-			//return false;
-		}
-
-		//Create our BackBuffer
-		ID3D11Texture2D* pBackBuffer;
-		iResult = m_pDXGISwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
-		if (FAILED(iResult))
-		{
-			char pErrorMessage[1024];
-			FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, iResult, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&pErrorMessage, 1024, NULL);
-			MessageBox(NULL, pErrorMessage, TEXT("Error : Can't get Buffer of swapchain"), MB_ICONERROR | MB_OK);
-			return false;
-		}
-
-		//Create our Render Target
-		iResult = m_pDX11Device->CreateRenderTargetView(pBackBuffer, NULL, &m_pDX11RenderTargetView);
-		pBackBuffer->Release();
-		if (FAILED(iResult))
-		{
-			char pErrorMessage[1024];
-			FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, NULL, iResult, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&pErrorMessage, 1024, NULL);
-			MessageBox(NULL, pErrorMessage, TEXT("Error : Can't create RenderTargetView"), MB_ICONERROR | MB_OK);
+			MessageBox(NULL, "Error : Can't get Buffer of swapchain / Create RenderTargetView", TEXT("Error : Can't get Buffer of swapchain"), MB_ICONERROR | MB_OK);
 			return false;
 		}
 
@@ -375,6 +364,257 @@ bool ImwPlatformWindowDX11::Init(ImwPlatformWindow* pMain)
 	}
 
 	return false;
+}
+
+bool ImwPlatformWindowDX11::CreateSwapChain()
+{
+	HWND hWnd = (HWND)m_pWindow->GetHandle();
+	int iWidth = 1;
+	int iHeight = 1;
+	m_pWindow->GetClientSize(&iWidth, &iHeight);
+	if (iWidth < 1)
+		iWidth = 1;
+	if (iHeight < 1)
+		iHeight = 1;
+
+	// No-flicker path: composition swap chain hosted by DirectComposition (no redirection
+	// surface); resized and presented from WM_NCCALCSIZE before the window adopts the new size.
+	if (m_eType != E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW)
+	{
+		IDXGIFactory2* pFactory2 = NULL;
+		if (SUCCEEDED(m_pDXGIFactory->QueryInterface(__uuidof(IDXGIFactory2), (void**)&pFactory2)) && pFactory2 != NULL)
+		{
+			DXGI_SWAP_CHAIN_DESC1 oDesc;
+			ZeroMemory(&oDesc, sizeof(oDesc));
+			oDesc.Width = (UINT)iWidth;
+			oDesc.Height = (UINT)iHeight;
+			oDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+			oDesc.Stereo = FALSE;
+			oDesc.SampleDesc.Count = 1;
+			oDesc.SampleDesc.Quality = 0;
+			oDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			oDesc.BufferCount = 2;
+			oDesc.Scaling = DXGI_SCALING_STRETCH; // CreateSwapChainForComposition requires STRETCH
+			oDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+			oDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+			oDesc.Flags = 0;
+
+			IDXGISwapChain1* pSwapChain1 = NULL;
+			HRESULT hr = pFactory2->CreateSwapChainForComposition(m_pDX11Device, &oDesc, NULL, &pSwapChain1);
+			pFactory2->Release();
+
+			if (SUCCEEDED(hr) && pSwapChain1 != NULL)
+			{
+				IDCompositionDevice* pDevice = NULL;
+				IDCompositionTarget* pTarget = NULL;
+				IDCompositionVisual* pVisual = NULL;
+				hr = DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void**)&pDevice);
+				if (SUCCEEDED(hr) && pDevice != NULL)
+					hr = pDevice->CreateTargetForHwnd(hWnd, FALSE, &pTarget);
+				if (SUCCEEDED(hr) && pTarget != NULL)
+					hr = pDevice->CreateVisual(&pVisual);
+				if (SUCCEEDED(hr) && pVisual != NULL)
+				{
+					hr = pTarget->SetRoot(pVisual);
+					if (SUCCEEDED(hr))
+						hr = pVisual->SetContent(pSwapChain1);
+					if (SUCCEEDED(hr))
+					{
+						D2D_RECT_F oClip = { 0.f, 0.f, (float)iWidth, (float)iHeight };
+						hr = pVisual->SetClip(oClip);
+					}
+					if (SUCCEEDED(hr))
+						hr = pDevice->Commit();
+				}
+				if (SUCCEEDED(hr))
+				{
+					m_pDCompDevice = pDevice;
+					m_pDCompTarget = pTarget;
+					m_pDCompVisual = pVisual;
+					m_pDXGISwapChain = pSwapChain1;
+					m_bCompositionSwapChain = true;
+					m_iSwapChainWidth = iWidth;
+					m_iSwapChainHeight = iHeight;
+					m_iClientWidth = iWidth;
+					m_iClientHeight = iHeight;
+					m_iClipWidth = iWidth;
+					m_iClipHeight = iHeight;
+					return true;
+				}
+				if (pVisual != NULL)
+					pVisual->Release();
+				if (pTarget != NULL)
+					pTarget->Release();
+				if (pDevice != NULL)
+					pDevice->Release();
+				pSwapChain1->Release();
+			}
+		}
+	}
+
+	// Legacy BitBlt swap chain fallback (also used for the layered drag-preview window).
+	DXGI_SWAP_CHAIN_DESC oSwapChainDesc;
+	ZeroMemory(&oSwapChainDesc, sizeof(DXGI_SWAP_CHAIN_DESC));
+	oSwapChainDesc.BufferCount = 1;
+	oSwapChainDesc.BufferDesc.Width = (UINT)iWidth;
+	oSwapChainDesc.BufferDesc.Height = (UINT)iHeight;
+	oSwapChainDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	oSwapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	oSwapChainDesc.OutputWindow = hWnd;
+	oSwapChainDesc.SampleDesc.Count = 1;
+	oSwapChainDesc.Windowed = true;
+
+	// A window created without a redirection surface can only be shown through composition.
+	// Try to turn the legacy redirection surface back on for this fallback path.
+	LONG_PTR iExStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
+	if ((iExStyle & WS_EX_NOREDIRECTIONBITMAP) != 0)
+	{
+		SetWindowLongPtr(hWnd, GWL_EXSTYLE, iExStyle & ~((LONG_PTR)WS_EX_NOREDIRECTIONBITMAP));
+		SetWindowPos(hWnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+		if ((GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0)
+		{
+			// The style is creation-only; without DirectComposition the legacy path cannot work.
+			return false;
+		}
+	}
+
+	HRESULT iResult = m_pDXGIFactory->CreateSwapChain(m_pDX11Device, &oSwapChainDesc, &m_pDXGISwapChain);
+	if (FAILED(iResult))
+		return false;
+
+	iResult = m_pDXGIFactory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
+	// Non-fatal, keep going without the association.
+	(void)iResult;
+	// Non-fatal, keep going without the association.
+
+	m_iSwapChainWidth = iWidth;
+	m_iSwapChainHeight = iHeight;
+	m_iClientWidth = iWidth;
+	m_iClientHeight = iHeight;
+	m_iClipWidth = iWidth;
+	m_iClipHeight = iHeight;
+	m_bClipDirty = false;
+	return true;
+}
+
+bool ImwPlatformWindowDX11::CreateRenderTargetView()
+{
+	if (NULL == m_pDXGISwapChain || NULL == m_pDX11Device)
+		return false;
+
+	ImwSafeRelease(m_pDX11RenderTargetView);
+
+	ID3D11Texture2D* pBackBuffer = NULL;
+	HRESULT iResult = m_pDXGISwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
+	if (FAILED(iResult) || NULL == pBackBuffer)
+		return false;
+
+	iResult = m_pDX11Device->CreateRenderTargetView(pBackBuffer, NULL, &m_pDX11RenderTargetView);
+	pBackBuffer->Release();
+	return SUCCEEDED(iResult) && NULL != m_pDX11RenderTargetView;
+}
+
+void ImwPlatformWindowDX11::ResizeSwapChain(int iWidth, int iHeight)
+{
+	if (NULL == m_pDXGISwapChain || iWidth <= 0 || iHeight <= 0)
+		return;
+
+	// Composition path: grow-only buffer. Shrinking the swap chain before the window shrinks
+	// leaves an uncovered (transparent/black) strip because Present/Commit is not atomic with
+	// the window rect change; keeping the buffer at least as large as the old window avoids
+	// any gap. The visual clip is set to the logical client size each frame.
+	int iBufferWidth = iWidth;
+	int iBufferHeight = iHeight;
+	if (m_bCompositionSwapChain)
+	{
+		if (iWidth < m_iSwapChainWidth) iBufferWidth = m_iSwapChainWidth;
+		if (iHeight < m_iSwapChainHeight) iBufferHeight = m_iSwapChainHeight;
+	}
+	if (iBufferWidth == m_iSwapChainWidth && iBufferHeight == m_iSwapChainHeight)
+		return;
+
+	m_pDX11DeviceContext->OMSetRenderTargets(0, NULL, NULL);
+	ImwSafeRelease(m_pDX11RenderTargetView);
+
+	HRESULT iResult = m_pDXGISwapChain->ResizeBuffers(0, (UINT)iBufferWidth, (UINT)iBufferHeight, DXGI_FORMAT_UNKNOWN, 0);
+	if (FAILED(iResult))
+	{
+		// Restore a usable render target for the old buffers and retry on a later size event.
+		CreateRenderTargetView();
+		if (NULL != m_pDX11RenderTargetView)
+			m_pDX11DeviceContext->OMSetRenderTargets(1, &m_pDX11RenderTargetView, NULL);
+		return;
+	}
+
+	if (!m_bCompositionSwapChain)
+	{
+		// Legacy path kept MakeWindowAssociation across resizes.
+		m_pDXGIFactory->MakeWindowAssociation((HWND)m_pWindow->GetHandle(), DXGI_MWA_NO_ALT_ENTER);
+	}
+
+	m_iSwapChainWidth = iBufferWidth;
+	m_iSwapChainHeight = iBufferHeight;
+	m_bClipDirty = true;
+	CreateRenderTargetView();
+	m_pDX11DeviceContext->OMSetRenderTargets(1, &m_pDX11RenderTargetView, NULL);
+}
+
+void ImwPlatformWindowDX11::WaitForCompositorClock()
+{
+	typedef HRESULT (WINAPI *PFN_DCompositionWaitForCompositorClock)(UINT, const HANDLE*, DWORD);
+	static PFN_DCompositionWaitForCompositorClock s_pWaitForCompositorClock = NULL;
+	static bool s_bResolved = false;
+	if (!s_bResolved)
+	{
+		s_bResolved = true;
+		HMODULE hDcomp = GetModuleHandleW(L"dcomp.dll");
+		if (hDcomp == NULL)
+			hDcomp = LoadLibraryW(L"dcomp.dll");
+		if (hDcomp != NULL)
+			s_pWaitForCompositorClock = (PFN_DCompositionWaitForCompositorClock)GetProcAddress(hDcomp, "DCompositionWaitForCompositorClock");
+	}
+	if (s_pWaitForCompositorClock != NULL)
+	{
+		s_pWaitForCompositorClock(0, NULL, 17);
+	}
+	else
+	{
+		// Pre-Windows 11 21H2 fallback: DwmFlush from dwmapi.dll (loaded dynamically so the
+		// binary has no import-table dependency on dwmapi.dll).
+		typedef HRESULT (WINAPI *PFN_DwmFlush)(void);
+		static PFN_DwmFlush s_pDwmFlush = NULL;
+		static bool s_bDwmResolved = false;
+		if (!s_bDwmResolved)
+		{
+			s_bDwmResolved = true;
+			HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+			if (hDwm != NULL)
+				s_pDwmFlush = (PFN_DwmFlush)GetProcAddress(hDwm, "DwmFlush");
+		}
+		if (s_pDwmFlush != NULL)
+			s_pDwmFlush();
+	}
+}
+
+void ImwPlatformWindowDX11::UpdateCompositionClip(int iWidth, int iHeight, bool bWaitForCompositor)
+{
+	if (!m_bCompositionSwapChain || NULL == m_pDCompVisual || NULL == m_pDCompDevice)
+		return;
+	if (iWidth <= 0 || iHeight <= 0)
+		return;
+	D2D_RECT_F oClip = { 0.f, 0.f, (float)iWidth, (float)iHeight };
+	m_pDCompVisual->SetClip(oClip);
+	m_pDCompDevice->Commit();
+	m_iClipWidth = iWidth;
+	m_iClipHeight = iHeight;
+	m_bClipDirty = false;
+	if (bWaitForCompositor)
+	{
+		// Make the new-size frame visible before WM_NCCALCSIZE returns and Windows publishes
+		// the new window rect (compose-rust #164 / DCompositionWaitForCompositorClock design).
+		m_pDCompDevice->WaitForCommitCompletion();
+		WaitForCompositorClock();
+	}
 }
 
 void ImwPlatformWindowDX11::RegenFontTexture(ImwPlatformWindow* pMain)
@@ -440,32 +680,16 @@ void ImwPlatformWindowDX11::RegenFontTexture(ImwPlatformWindow* pMain)
 
 void ImwPlatformWindowDX11::OnClientSize(int iClientWidth, int iClientHeight)
 {
-	if (NULL != m_pDXGISwapChain)
+	if (NULL != m_pDXGISwapChain && iClientWidth > 0 && iClientHeight > 0)
 	{
-		m_pDX11DeviceContext->OMSetRenderTargets(0, 0, 0);
+		const bool bDeferredShrink = m_bPendingDeferredResize &&
+			iClientWidth == m_iPendingWidth && iClientHeight == m_iPendingHeight;
+		m_bPendingDeferredResize = false;
 
-		m_pDX11RenderTargetView->Release();
-
-		HRESULT iResult;
-		iResult = m_pDXGISwapChain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
-		// Perform error handling here!
-
-		iResult = m_pDXGIFactory->MakeWindowAssociation((HWND)m_pWindow->GetHandle(), DXGI_MWA_NO_ALT_ENTER);
-		// Perform error handling here!
-
-		// Get buffer and create a render-target-view.
-		ID3D11Texture2D* pBuffer;
-		iResult = m_pDXGISwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBuffer);
-		// Perform error handling here!
-
-		iResult = m_pDX11Device->CreateRenderTargetView(pBuffer, NULL, &m_pDX11RenderTargetView);
-		// Perform error handling here!
-		pBuffer->Release();
-
-		m_pDX11DeviceContext->OMSetRenderTargets(1, &m_pDX11RenderTargetView, NULL);
-
-		int iWidth, iHeight;
-		m_pWindow->GetSize( &iWidth, &iHeight );
+		ResizeSwapChain(iClientWidth, iClientHeight);
+		m_iClientWidth = iClientWidth;
+		m_iClientHeight = iClientHeight;
+		m_bClipDirty = true;
 
 		// Set up the viewport.
 		D3D11_VIEWPORT oViewport;
@@ -476,12 +700,69 @@ void ImwPlatformWindowDX11::OnClientSize(int iClientWidth, int iClientHeight)
 		oViewport.TopLeftX = 0;
 		oViewport.TopLeftY = 0;
 		m_pDX11DeviceContext->RSSetViewports(1, &oViewport);
+
+		// A shrink/mixed resize was deferred from WM_NCCALCSIZE until the window rect actually
+		// shrank (the old, larger visual would otherwise expose a transparent strip). Present
+		// the new-size frame synchronously now, inside WM_SIZE.
+		if (bDeferredShrink && m_bCompositionSwapChain && m_bHasRenderedOnce &&
+			NULL != m_pDX11RenderTargetView && !m_bInBeforeResize)
+		{
+			m_bSynchronousResizePresent = true;
+			RepaintNowAtSize(iClientWidth, iClientHeight);
+			m_bSynchronousResizePresent = false;
+		}
 	}
+}
+
+void ImwPlatformWindowDX11::OnBeforeClientSize(int iClientWidth, int iClientHeight)
+{
+	if (!m_bCompositionSwapChain || !m_bHasRenderedOnce || NULL == m_pDXGISwapChain || NULL == m_pContext)
+		return;
+	if (m_bInBeforeResize || iClientWidth <= 0 || iClientHeight <= 0)
+		return;
+	if (iClientWidth == m_iClientWidth && iClientHeight == m_iClientHeight)
+		return;
+
+	// Only safe between frames; if the resize was triggered from inside OnGui (e.g. the
+	// maximize button), let WM_SIZE + the normal frame path handle it.
+	ImGuiContext* pCurrentContext = ImGui::GetCurrentContext();
+	if ((pCurrentContext != NULL && pCurrentContext->WithinFrameScope) ||
+		(m_pContext != NULL && m_pContext->WithinFrameScope) ||
+		ImwPlatformWindow::IsContextSet())
+		return;
+
+	const bool bGrow = (iClientWidth >= m_iClientWidth && iClientHeight >= m_iClientHeight);
+	if (!bGrow)
+	{
+		// Defer shrink/mixed resizes to WM_SIZE: presenting a smaller visual while the old
+		// larger window rect is still live would expose an uncovered transparent strip.
+		// The grow-only swap chain buffer keeps the old frame covering the window in between.
+		m_bPendingDeferredResize = true;
+		m_iPendingWidth = iClientWidth;
+		m_iPendingHeight = iClientHeight;
+		return;
+	}
+
+	m_bInBeforeResize = true;
+	ResizeSwapChain(iClientWidth, iClientHeight);
+	if (NULL != m_pDX11RenderTargetView && m_iSwapChainWidth >= iClientWidth && m_iSwapChainHeight >= iClientHeight)
+	{
+		// Grow: resize, paint and present the new-size frame before the window actually grows.
+		// The old smaller window clips the larger visual, so no gap is exposed.
+		m_bSynchronousResizePresent = true;
+		if (RepaintNowAtSize(iClientWidth, iClientHeight))
+		{
+			m_iClientWidth = iClientWidth;
+			m_iClientHeight = iClientHeight;
+		}
+		m_bSynchronousResizePresent = false;
+	}
+	m_bInBeforeResize = false;
 }
 
 void ImwPlatformWindowDX11::RenderDrawLists(ImDrawData* pDrawData)
 {
-	if (NULL != m_pDXGISwapChain)
+	if (NULL != m_pDXGISwapChain && NULL != m_pDX11RenderTargetView)
 	{
 		float fBgColor[4] = { 0.4f, 0.4f, 0.4f, 1.0f };
 
@@ -615,7 +896,24 @@ void ImwPlatformWindowDX11::RenderDrawLists(ImDrawData* pDrawData)
 
 		oDeviceContextBackupState.Restore(m_pDX11DeviceContext);
 
-		//Present the backbuffer to the screen
+		// Present once (no vblank wait here; a resize frame synchronizes through DirectComposition
+		// commit completion + compositor clock in the block below).
+		if (m_bCompositionSwapChain && m_bSynchronousResizePresent)
+		{
+			ImwWindowManagerDX11* pWindowManagerDX11 = (ImwWindowManagerDX11*)ImwWindowManager::GetInstance();
+			if (pWindowManagerDX11 != NULL)
+				pWindowManagerDX11->SyncIntelOutput();
+		}
 		m_pDXGISwapChain->Present(0, 0);
+		if (m_bCompositionSwapChain)
+		{
+			const int iFrameWidth = (int)(ImGui::GetIO().DisplaySize.x + 0.5f);
+			const int iFrameHeight = (int)(ImGui::GetIO().DisplaySize.y + 0.5f);
+			if (m_bSynchronousResizePresent)
+				UpdateCompositionClip(iFrameWidth, iFrameHeight, true);
+			else if (m_bClipDirty || iFrameWidth != m_iClipWidth || iFrameHeight != m_iClipHeight)
+				UpdateCompositionClip(iFrameWidth, iFrameHeight, false);
+		}
+		m_bHasRenderedOnce = true;
 	}
 }

@@ -7,13 +7,14 @@ Everything here was verified against the sources in this repo; measured numbers 
 
 > Companion docs: [`IMWINDOW_BUILD.md`](IMWINDOW_BUILD.md) covers project structure and the CMake/build
 > plumbing; [`CPP_VERIFICATION.md`](CPP_VERIFICATION.md) holds the C++ test results. Status: the app is integrated
-> (`src/main.cpp` + `src/ui/app.*`). Four local `lib/ImWindow` patches are **applied**: Route A font hook (`ImwConfig.h`
+> (`src/main.cpp` + `src/ui/app.*`). Five local `lib/ImWindow` patches are **applied**: Route A font hook (`ImwConfig.h`
 > `IMW_CUSTOM_FONTS` + `ImwWindowManager.cpp::Init()`, §9.2 — UI primary is now **Segoe UI** with Malgun Gothic merged
 > for Korean-only ranges), main-window close + `SetMainWindowCloseCallback` (§3.4, §11), visible splitters in
-> `ImwContainer::Paint` (§5 — 9 px hit area, line + grip pill), and EasyWindowWin32 manual borderless resizing
+> `ImwContainer::Paint` (§5 — 9 px hit area, line + grip pill), EasyWindowWin32 manual borderless resizing
 > clamping to a 480x320 minimum with the opposite edge anchored (no window slide when dragging the left/top edge
 > past the minimum) plus the window class loading the embedded application icon from resource id 1 (`app.rc`,
-> §7). `DockWith(..., RIGHT, r)` gives the **new** window the
+> §7), and **no-flicker live resize** (composition swap chain + DirectComposition visual, `WS_EX_NOREDIRECTIONBITMAP`,
+> synchronous paint/present from `WM_NCCALCSIZE` before the window adopts the new size, §8.1). `DockWith(..., RIGHT, r)` gives the **new** window the
 > share `r` for every orientation (§5 — corrected below); panels no longer inherit `ImwMenu` (§11). The app persists
 > layout/window/files/settings via `src/ui/persist.*` (§5, §12.7).
 
@@ -46,9 +47,9 @@ Contents
 | `lib/ImWindow/ImWindow/ImwMenu/ImwStatusBar/ImwToolBar.{h,cpp}` | Lightweight base classes that auto-register themselves in the manager's vector. |
 | `lib/ImWindow/ImWindowEasyWindow/ImwWindowManagerEasyWindow.cpp` | Base for easy-window managers: custom-frame flag, cursor pos (Win32 `GetCursorPos`), left click (`GetAsyncKeyState`). |
 | `lib/ImWindow/ImWindowEasyWindow/ImwPlatformWindowEasyWindow.cpp` | Creates the OS window via EasyWindow, maps EasyWindow keys to ImGui keys, pumps mouse/key/char/focus/drop into `ImGuiIO`. |
-| `lib/ImWindow/Externals/EasyWindow/EasyWindowWin32.cpp` | Raw Win32 window + WndProc: message pump (max 10 msgs/frame/window), mouse capture, borderless resize (`WM_NCHITTEST`), `WM_CHAR`, drop files. **Patched:** manual resize clamps to a 480×320 minimum with the opposite edge anchored (§7), and the window class loads the embedded application icon from resource id 1. |
-| `lib/ImWindow/ImWindowDX11/ImwWindowManagerDX11.{h,cpp}` | DXGI factory + D3D11 device/context, creates `ImwPlatformWindowDX11`, DX11 title bar (icon + title + min/max/close). |
-| `lib/ImWindow/ImWindowDX11/ImwPlatformWindowDX11.cpp` | Swap chain, RTV, ImGui shaders (compiled with `D3DCompile` at runtime), dynamic VB/IB, font texture upload, `RenderDrawLists()`. |
+| `lib/ImWindow/Externals/EasyWindow/EasyWindowWin32.cpp` | Raw Win32 window + WndProc: message pump (max 10 msgs/frame/window), mouse capture, borderless resize (`WM_NCHITTEST`), `WM_CHAR`, drop files. **Patched:** manual resize clamps to a 480×320 minimum with the opposite edge anchored (§7), the window class loads the embedded application icon from resource id 1, `WM_NCCALCSIZE` fires `OnNcCalcSize` after the maximized inset (§8.1), and `E_FLAG_NO_REDIRECTION_BITMAP` adds `WS_EX_NOREDIRECTIONBITMAP` at window creation. |
+| `lib/ImWindow/ImWindowDX11/ImwWindowManagerDX11.{h,cpp}` | DXGI factory (`CreateDXGIFactory1` → `IDXGIFactory2`) + D3D11 device/context (BGRA support) + optional Intel iGPU output (`SyncIntelOutput()`), creates `ImwPlatformWindowDX11`, DX11 title bar (icon + title + min/max/close). |
+| `lib/ImWindow/ImWindowDX11/ImwPlatformWindowDX11.cpp` | Composition swap chain + DirectComposition visual (legacy BitBlt swap chain for the drag-preview window), RTV, ImGui shaders (compiled with `D3DCompile` at runtime), dynamic VB/IB, font texture upload, `RenderDrawLists()`, synchronous `WM_NCCALCSIZE` resize+paint+present (§8.1). |
 | `lib/ImWindow/Externals/imgui/` | Dear ImGui 1.91.9 (`imgui.cpp`, `imgui_draw.cpp`, `imgui_tables.cpp`, `imgui_widgets.cpp`, `backends/imgui_impl_win32/dx11.cpp` NOT used by ImWindow's build; they are only linked into the unused `imgui2` sample target). |
 | `lib/ImWindow/ImwConfig.h` | Includes `imgui.h`, **`imgui_internal.h`**, `JsonStthm.h`; defines `IMW_USE_LAYOUT_SERIALIZATION` and `IMW_CUSTOM_*` hooks — including the applied `IMW_CUSTOM_FONTS(io)` → `::dntui::install_fonts_before_init(io)` font hook. |
 | `src/ui/*` | UI components (theme/fonts, file dialogs, text view, DNT grid, log view, clipboard) and the integrated app (`app.{hpp,cpp}` = `DntApp`/panels/menus/jobs, `app_state.{hpp,cpp}` = `Workspace`). |
@@ -63,7 +64,8 @@ Contents
   * ImWindow core + EasyWindow + DX11 backend + `JsonStthm.cpp`
   * `add_subdirectory(Externals/imgui)` → static lib `imgui` (`imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp imgui_demo.cpp`)
   * It also declares an extra executable target `imgui2` (the stock Win32+D3D11 ImGui example from `Externals/imgui/examples`). It is part of the default `ALL` target, so a plain `ninja` in `build-release` builds it too (extra compile/link time for `backends/imgui_impl_win32.cpp` + `imgui_impl_dx11.cpp` + the example `main.cpp`). It is **not** linked into `dntools` and must not be confused with ImWindow's own EasyWindow backends; use `ninja dntools` to skip it.
-* `dntools` links `ImWindow d3d11 dxgi d3dcompiler libdeflate_static ole32`. `ole32` is needed by `IFileOpenDialog`/`IFileSaveDialog` (`src/ui/file_dialog.cpp`).
+* Resize frames are presented once and synchronize with the compositor (`SetClip` + `Commit` + `WaitForCommitCompletion` + `DCompositionWaitForCompositorClock` / dynamic `DwmFlush`); normal frames keep `Present(0,0)` + monitor-refresh precise sleep.
+* `dntools` links `ImWindow d3d11 dxgi dcomp d3dcompiler winmm libdeflate_static ole32`; all project `Sleep` calls now use `dntui::precise_sleep` (`src/ui/precise_sleep.cpp`) directly. `ole32` is needed by `IFileOpenDialog`/`IFileSaveDialog` (`src/ui/file_dialog.cpp`); `winmm` by `timeGetDevCaps`/`timeBeginPeriod` in precise sleep.
 * Include paths: `target_include_directories(dntools PRIVATE ${imwindow})` is already set, so `#include "ImWindow/ImwWindowManager.h"`, `#include "ImWindow/ImwWindow.h"`, `#include "ImWindowDX11/ImwWindowManagerDX11.h"` work. The `imgui` include directory is **PRIVATE** to the `imgui` target and does **not** propagate; `src/ui/ui_imgui.hpp` resolves `imgui.h` via `-I …/Externals/imgui` if present, otherwise via the relative path `../../lib/ImWindow/Externals/imgui/imgui.h`. If you add `-I lib/ImWindow/Externals/imgui` explicitly, both work. `CMakeLists.txt` also adds `${CMAKE_SOURCE_DIR}/src`, so app code includes `"ui/theme.hpp"`, `"pak/pak_core.hpp"`, `"dnt/dnt_table.hpp"`, `"viewers/dds.hpp"`.
 * The UI components are integrated in `CMakeLists.txt`: `add_executable(dntools ...)` lists `src/main.cpp`, `src/ui/app.cpp`, `app_state.cpp`, `theme.cpp`, `file_dialog.cpp`, `text_view.cpp`, `dnt_grid.cpp`, `log_view.cpp`, `platform_win32.cpp`, `persist.cpp`, all `src/pak/*` core sources (incl. `shader_pack.cpp`), all `src/dnt/*` sources and all `src/viewers/*` sources (`dds`, `msh`, `skn`, `ani`, `skeleton`, `material`, `act`, `act_library`, `effect`, `mesh_renderer`). Add any new `.cpp` there explicitly.
 * ImGui build flags: `imconfig.h` is stock (no `IMGUI_DISABLE_OBSOLETE_FUNCTIONS`), so both the bool `BeginChild` overload used by ImWindow and the modern `ImGuiChildFlags` API used by `src/ui` compile. `IMGUI_DEFINE_MATH_OPERATORS` is defined only in some ImWindow `.cpp` files (ImwWindowManager.cpp, ImwPlatformWindow.cpp, ImwWindowManagerDX11.cpp), not globally — don't rely on `ImVec2 operator+` in your own code unless you define it yourself.
@@ -97,9 +99,9 @@ Constructor chain: `ImwWindowManagerDX11(bool bCustomFrame)` → `ImwWindowManag
    ```
    `IMW_CUSTOM_FONTS(io)` is defined in `lib/ImWindow/ImwConfig.h` as `::dntui::install_fonts_before_init(io)`, so the app fonts become `Fonts[0]` and are baked into the atlas before the DX11 texture exists (section 9.2).
 5. `CreatePlatformWindow(MAIN, NULL)` → `ImwPlatformWindowDX11`:
-   * EasyWindow window `"ImwPlatformWindowEasyWindow"`, 800×600, style `E_STYLE_BORDERLESS_RESIZABLE` (custom frame), flags `CATCH_ALT_KEY | ACCEPT_FILES_DROP | ALWAYS_CAPTURE_MOUSE_ON_CLICK`.
-   * Compiles the ImGui VS/PS (`vs_4_0`/`ps_4_0`) via `D3DCompile`, creates input layout, constant buffer, blend/rasterizer (scissor) state.
-   * Creates an `IDXGISwapChain` (BufferCount=1, `DXGI_FORMAT_R8G8B8A8_UNORM`, windowed), disables Alt+Enter (`MakeWindowAssociation(NO_ALT_ENTER)`), creates the RTV.
+   * EasyWindow window `"ImwPlatformWindowEasyWindow"`, 800×600, style `E_STYLE_BORDERLESS_RESIZABLE` (custom frame), flags `CATCH_ALT_KEY | ACCEPT_FILES_DROP | ALWAYS_CAPTURE_MOUSE_ON_CLICK | NO_REDIRECTION_BITMAP` (the last for the composited DX11 windows; not for the layered drag preview).
+   * Compiles the ImGui VS/PS (`vs_4_0`/`ps_4_0`) via `D3DInclude`, creates input layout, constant buffer, blend/rasterizer (scissor) state.
+   * Creates a `IDXGISwapChain1` via `CreateSwapChainForComposition` (`BufferCount=2`, `FLIP_SEQUENTIAL`, `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_IGNORE`) and binds it to an `IDCompositionVisual` root on the HWND (`DCompositionCreateDevice(NULL, IID_IDCompositionDevice)` — see §8.1); creates the RTV. The layered drag-preview window keeps the legacy 1-buffer BitBlt chain.
    * `RegenFontTexture(nullptr)` → `io.Fonts->GetTexDataAsRGBA32()` (builds the atlas if needed), creates the font `ID3D11Texture2D`/SRV/sampler, sets `io.Fonts->TexID = (ImTextureID)m_pDX11FontTextureView`.
    * `Show(true)`.
 6. `CanCreateMultipleWindow()` is `true` for DX11 → creates the **drag preview** window (`E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW`, style `WS_POPUP`, alpha 128, own ImGuiContext sharing the font atlas, own swap chain). It is shown while a tab is dragged outside dock areas.
@@ -112,12 +114,14 @@ After `Init()` returns the main context is current and **no frame is in progress
 The app loop is:
 
 ```cpp
-while (mgr.Run(false) && mgr.Run(true)) {
-    Sleep(16);
+while (true) {
+    if (!mgr.Run(false)) break;
+    if (!mgr.Run(true)) break;
+    ... // monitor-refresh pacing with precise_sleep + idle power saver (details below)
 }
 ```
 
-* `Run(false)` = **update + simulate**:
+* `Run(false)` = **update + simulate** (resets `m_bSynchronousFrame`):
   * `PreUpdate()`: for main, drag preview and each secondary window → `EasyWindow::Update()` (pumps up to 10 pending messages per window: `PeekMessage(PM_NOREMOVE)` + `GetMessage/TranslateMessage/DispatchMessage`), syncs `io.KeyCtrl/KeyShift/KeyAlt`, sets the OS cursor from the ImGui mouse cursor.
   * `Update()`:
     1. `UpdatePlatformwWindowActions()` — show/hide/maximize/minimize/position/size/destroy; a queued DESTROY of the main window calls `Destroy()`.
@@ -127,9 +131,11 @@ while (mgr.Run(false) && mgr.Run(true)) {
     5. `UpdateDragWindow()` (tab dragging / drop highlight).
     6. `Paint()` for main, drag preview and every secondary window, then `PostPaint()` (drop highlight overlay via foreground draw list, 1px window border).
   * Returns `m_pMainPlatformWindow != NULL` (false after a main-window close was processed).
-* `Run(true)` = **render**: `PreRender()`, then for every platform window with `m_bNeedRender`: `pWindow->Render()` → switch context, `ImGui::Render()`, `RenderDrawLists(GetDrawData())` (DX11: clear, upload VB/IB, draw, `Present(0,0)` — **no vsync**, so keep `Sleep(16)` or implement your own frame pacing / `DwmFlush`), `RestoreContext()`. `PostRender()`.
+* `Run(true)` = **render**: `PreRender()`, then for every platform window with `m_bNeedRender`: `pWindow->Render()` → switch context, `ImGui::Render()`, `RenderDrawLists(GetDrawData())` (DX11: clear, upload VB/IB, draw, `Present(0,0)` — **no vsync**, paced by the loop's monitor-refresh `precise_sleep` / compositor waits on resize), `RestoreContext()`. `PostRender()`.
+* **Synchronous resize frames (§8.1):** `WM_NCCALCSIZE` (dispatched during `PreUpdate`'s message pump, i.e. between ImGui frames) calls `OnBeforeClientSize`. Grow resizes (grow-only buffer) and calls `RepaintNowAtSize(w,h)` before the window grows (old smaller window clips the larger visual). Shrink/mixed sets `m_bPendingDeferredResize` and returns; `WM_SIZE` → `OnClientSize` calls `RepaintNowAtSize(w,h)` after the window shrank (the larger old buffer covers the window in between, so no transparent strip is exposed). `Paint()` skips that window in the same `Update()` (already painted) and `WasResizedSynchronously()` lets the app skip the frame sleep, so queued resize messages are processed back-to-back paced by `WaitForCommitCompletion` + `DCompositionWaitForCompositorClock`.
+* **Precise `Sleep` + dynamic monitor pacing + idle power saver:** all project `Sleep` calls were replaced with `dntui::precise_sleep(seconds)` (`src/ui/precise_sleep.cpp`: `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` short waits + `QueryPerformanceCounter` spin; per-thread timer; legacy fallback omitted; `precise_sleep(0.016)` ≈ 16.000 ms; `winmm` linked for `timeBeginPeriod`). `runApp` queries the main window's monitor (`ImwPlatformWindow::GetWindowHandle()` → `window_monitor`/`window_refresh_rate_hz`: `MonitorFromWindow` + `GetMonitorInfoW` + `EnumDisplaySettingsW`; re-queries on monitor change and once per second) and sleeps to `1/refreshHz` with a frame deadline (100 Hz monitor → ~100 FPS; moving the window to a 60 Hz monitor at runtime → ~60 FPS; verified with MSI Afterburner/RTSS OSD: 96 FPS / 9.9 ms on DISPLAY2 100 Hz, 58 FPS / 16.4 ms after moving to DISPLAY1 60 Hz). Idle power saver (local Dear ImGui 1.91.9 has no built-in `EnablePowerSavingMode` flag): after 1 s without input (mouse position/buttons/wheel/keys/text-input hash) and with `DntApp::wantsContinuousFrames()` false (no 3D mesh/ACT playback, no pack/repack job), or when minimized, the loop targets 5 FPS and blocks in `wait_for_message_or_timeout` (`MsgWaitForMultipleObjectsEx(..., QS_INPUT, MWMO_INPUTAVAILABLE)`); any input wakes it immediately (verified: idle OSD 5 FPS / 201 ms, mouse move resumes full refresh).
 
-`Paint()` always marks the platform window `m_bNeedRender = true`, so with the classic loop every iteration renders. Because `Sleep(16)` is quantised by the default 15.6 ms timer tick the loop runs ~60–64 FPS. (For smoother input latency you can call `timeBeginPeriod(1)` from winmm, or restructure the loop with `MsgWaitForMultipleObjects`, but the simple loop is fine for a tool.)
+`Paint()` always marks the platform window `m_bNeedRender = true`, so with the classic loop every iteration renders. The app loop paces to the current monitor's refresh rate with `dntui::precise_sleep` (high-resolution waitable timer + QPC spin) and drops to 5 FPS when idle (1 s no input, no continuous 3D/ACT/job work).
 
 ### 3.4 Shutdown
 
@@ -266,7 +272,7 @@ public:
   * orthographic projection constant buffer (`DisplaySize`);
   * **backs up** viewports/scissors/RS/BS/shader resources/samplers/shaders/CBs/IA state and restores them after drawing (`BACKUP_DX11_STATE`);
   * per command: `UserCallback` if set, else `PSSetShaderResources(0, 1, (ID3D11ShaderResourceView**)&pCommand->TextureId)`, scissor = clip rect, `DrawIndexed`;
-  * `Present(0, 0)` (no vsync, BufferCount=1).
+  * `Present(0, 0)` (no vsync; writes the current back buffer; composition/buffer handling in §8.1).
 * **Textures / `ImGui::Image`**: the pixel shader samples `Texture2D texture0 : register(t0)` and the renderer binds `ImTextureID` directly as an `ID3D11ShaderResourceView*`. So to display a texture: create an SRV and call
   ```cpp
   ImGui::Image((ImTextureID)(intptr_t)srv, ImVec2(w, h));               // 1.91.9: no tint/border args
@@ -276,8 +282,23 @@ public:
   D3D11 textures have the origin at top-left and ImGui UV (0,0) is top-left, so no vertical flip is needed (unlike OpenGL). Don't destroy the texture while a frame referencing it can still be presented.
 * **3D viewport**: ImWindow has no ImGui multi-viewport / no docking branch, and `RenderDrawLists` is not designed to render scene geometry before the UI (it clears the RTV itself). Recommended approach: render the 3D scene (mesh preview, DDS preview, etc.) into an **offscreen `ID3D11Texture2D` + RTV (+ depth) + SRV**, then show it with `ImGui::Image` in your panel each frame. Implemented for the 3D mesh viewer: `dnt::viewers::MeshRenderer` renders MSH+SKN+ANI into an offscreen RGBA8 + D24S8 target (`color_srv()` shown via `ImDrawList::AddImage` + `InvisibleButton`); `render(camera)` binds its own pipeline state and unbinds render targets/resources before returning, so it is safe to call from `OnGui` before ImGui's DX11 draw pass. If you need to render directly to the backbuffer, subclass `ImwPlatformWindowDX11` / `ImwWindowManagerDX11` (both `CreatePlatformWindow` and `RenderDrawLists` are virtual) — but that requires linking/overriding the protected factory and is not needed for a textured viewport.
 * Getting the device from app code: keep your own `ImwWindowManagerDX11&` reference or cast `static_cast<ImwWindowManagerDX11*>(ImwWindowManager::GetInstance())`; `GetDX11Device()`, `GetDX11DeviceContext()`, `GetDXGIFactory()` are public. If you use `SetContext`/custom rendering outside OnGui, remember `ImwPlatformWindow::SetContext/RestoreContext` are protected.
-* Shaders are compiled at runtime with `D3DCompile` → `d3dcompiler` must be linked (it is). On resize `OnClientSize` calls `ResizeBuffers` and recreates the RTV and viewport; ImGui's DisplaySize follows `GetClientSize()` each frame.
+* Shaders are compiled at runtime with `D3DCompile` → `d3dcompiler` must be linked (it is). On resize `OnBeforeClientSize`/`OnClientSize` call `ResizeSwapChain` (`ResizeBuffers` + recreate the RTV + viewport) and ImGui's DisplaySize follows `GetClientSize()` (or the override during a synchronous resize frame) each frame.
 * Font texture: RGBA32, `DXGI_FORMAT_R8G8B8A8_UNORM`, linear wrap sampler; `RegenFontTexture(nullptr)` releases only `m_pDX11FontTextureView` (not the old texture object) — calling it a few times is acceptable, calling it every frame is a leak.
+
+### 8.1 No-flicker live resize (composition swap chain + DirectComposition)
+
+Reference: `bigfatbrowncat/noflicker_directx_window` (originated from the gamedev.net thread by jbatez) and its issue #1. The key trick is to resize the swap chain, draw and present a frame at the new size **before** the window actually adopts the new rectangle (in `WM_NCCALCSIZE`), using a `CreateSwapChainForComposition` flip-model chain hosted by a DirectComposition visual (no GDI redirection surface).
+
+* **Window:** non-drag-preview `ImwPlatformWindowDX11` windows are created with `WS_EX_NOREDIRECTIONBITMAP` (`EasyWindow::E_FLAG_NO_REDIRECTION_BITMAP`). Runtime `SetWindowLongPtr(GWL_EXSTYLE, ex | WS_EX_NOREDIRECTIONBITMAP)` does not stick (verified: stayed `0x110`); it must be in `CreateWindowEx`.
+* **Swap chain:** `ImwPlatformWindowDX11::CreateSwapChain()` queries `IDXGIFactory2` from the manager's factory (`CreateDXGIFactory1(IDXGIFactory2)`, device created with `D3D11_CREATE_DEVICE_BGRA_SUPPORT`), creates `DXGI_SWAP_CHAIN_DESC1 { Width, Height, Format=B8G8R8A8_UNORM, BufferCount=2, BufferUsage=RENDER_TARGET_OUTPUT, SwapEffect=FLIP_SEQUENTIAL, Scaling=STRETCH, AlphaMode=IGNORE, Flags=0 }` via `CreateSwapChainForComposition` (STRETCH is required; `DXGI_SCALING_NONE` fails), then `DCompositionCreateDevice(NULL, IID_IDCompositionDevice)` → `CreateTargetForHwnd(hwnd, FALSE)` → `CreateVisual` → `SetRoot` → `SetContent(swapChain)` → `SetClip(0,0,w,h)` → `Commit`. The drag-preview window (WS_POPUP + layered alpha) uses the legacy 1-buffer `CreateSwapChain` BitBlt chain.
+* **Grow-only buffer + clip:** the composition swap chain buffer is never shrunk during a drag (`ResizeSwapChain` only reallocates when the requested size exceeds the buffer); `RenderDrawLists` sets the visual clip to the logical `DisplaySize` (`UpdateCompositionClip`). An oversized buffer with a clip to the logical client size keeps the window fully covered in every intermediate state, so no transparent/black strip can open (the failure mode described in compose-rust issue #164 and #1175).
+* **Resize path:** `EasyWindowWin32::Proc` `WM_NCCALCSIZE` computes the incoming client size (after the maximized border inset) and fires `OnNcCalcSize` **before returning 0**. `ImwPlatformWindowEasyWindow` forwards it to `OnBeforeClientSize(w,h)`. Guards: composition enabled, has rendered at least once, no ImGui frame in progress (`WithinFrameScope` in either current/target context), not `IsContextSet()`, `w/h > 0`.
+  * **Grow** (`w >= clientW && h >= clientH`): `ResizeSwapChain` grows the buffer if needed, then `m_bSynchronousResizePresent = true; RepaintNowAtSize(w,h)` before the window adopts the new rect. The old smaller window clips the larger visual, so no gap is exposed.
+  * **Shrink / mixed** (either dimension smaller): set `m_bPendingDeferredResize` + pending size and return without presenting. Windows then commits the smaller window rect and sends `WM_SIZE`; `OnClientSize` sees the pending size, keeps the grow-only buffer (still covering the window), and calls `RepaintNowAtSize(w,h)` synchronously after the rect shrank. This avoids the guaranteed uncovered strip that a smaller visual presented during `WM_NCCALCSIZE` would expose inside the still-larger window (left-edge drag moving right was the repro).
+  * `RepaintNowAtSize` overrides `GetSize()` to the new size, runs `Paint()` + `PostPaint()` + `Render()` synchronously for this window. `RenderDrawLists` presents once with `Present(0,0)`; on a sync resize frame it then calls `visual->SetClip(0,0,w,h)`, `Commit()`, `WaitForCommitCompletion()`, and `DCompositionWaitForCompositorClock(0, NULL, 17)` (resolved dynamically from `dcomp.dll`, Win11 21H2+; on older Windows dynamically loaded `dwmapi.dll!DwmFlush`), all before returning (before the rect change for grow; after it for shrink). Normal frames only commit the clip when the logical size changes.
+* **Frame pacing:** `RepaintNowAtSize` marks the window `m_bPaintedSynchronously`, so `Paint()` in the same loop iteration skips repainting it; `ImwWindowManager::m_bSynchronousFrame` makes `WasResizedSynchronously()` true and `app::runApp` skips the frame sleep that iteration. Resize messages are processed back-to-back, paced by commit completion + compositor clock. Normal pacing follows the monitor refresh rate via `dntui::precise_sleep` (100 Hz → ~100 FPS, 60 Hz → ~60 FPS), with idle power saver at 5 FPS after 1 s without input (see §3.3).
+* **Intel iGPU workaround:** `ImwWindowManagerDX11::InternalInit` scans adapters for VendorId `0x8086` and keeps its first `IDXGIOutput`; `SyncIntelOutput()` calls `WaitForVBlank()` right before the resize present (no-op on AMD/NVIDIA-only systems).
+* **Limits / notes:** requires DirectComposition (Windows 10/11 desktop; `dcomp` linked, `dwmapi.dll` loaded only as pre-Win11 fallback). If composition creation fails the app shows the existing swap-chain error because the no-redirection style is creation-only. `WS_EX_NOREDIRECTIONBITMAP` windows rely on DComp for all pixels (no GDI redirection surface); the layered drag preview is excluded. The primary fix follows `bigfatbrowncat/noflicker_directx_window` plus the compose-rust #164 / #157 / #1175 design (single Present + DComp `SetClip`/`Commit`/`WaitForCommitCompletion` + compositor clock, grow-only buffer, deferred shrink). The UWP `SynchronizedCommit` gist (apkipa) requires XAML Islands / undocumented user32 ordinals + a manifest and is intentionally not used.
 
 ---
 
@@ -298,7 +319,7 @@ Glyph range pointers handed to `ImFontConfig::GlyphRanges` (or `AddFontFromFileT
 
 Because it is the first font registered, it becomes `Fonts[0]` → default font in every ImWindow context (main, floating, drag preview) and the atlas is built once (`ImWindow` calls `io.Fonts->Build()` right after the hook, before the DX11 texture upload).
 
-The hook is **applied** in `lib/ImWindow` (keep it — one of the four intentional local `lib/` patches; the others are the main-window close/callback, the visible splitters, and the EasyWindowWin32 resize minimum + icon resource, see §3.4, §5, §7). The patch in `lib/ImWindow/ImWindow/ImwWindowManager.cpp`, `Init()`:
+The hook is **applied** in `lib/ImWindow` (keep it — one of the five intentional local `lib/` patches; the others are the main-window close/callback, the visible splitters, the EasyWindowWin32 resize minimum + icon resource, and the no-flicker composition-swapchain resize path, see §3.4, §5, §7, §8.1). The patch in `lib/ImWindow/ImWindow/ImwWindowManager.cpp`, `Init()`:
 
 Before the patch the code read:
 
@@ -564,8 +585,10 @@ int main() {
     mgr.DockWith(log,    files, ImWindow::E_DOCK_ORIENTATION_BOTTOM, 0.32f); // files 68% / logs 32% (left column)
     // app.openStartup(paks, openFile);  // deferred: loaded in the first OnGui frame (CalcTextSize needs an active frame/font)
 
-    while (mgr.Run(false) && mgr.Run(true)) {
-        Sleep(16);   // Present has no vsync; or pace with timeBeginPeriod(1) + sleep for lower CPU
+    while (true) {
+        if (!mgr.Run(false)) break;
+        if (!mgr.Run(true)) break;
+        ... // app loop: monitor refresh pacing (precise_sleep) + idle power saver (5 FPS)
     }
     return 0;        // ~ImwWindowManagerDX11() -> Destroy(); contexts/windows freed by the manager
 }

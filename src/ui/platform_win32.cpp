@@ -8,6 +8,7 @@
 #include <string>
 
 #include "platform_win32.hpp"
+#include "ui/precise_sleep.hpp"
 
 #include "ImWindow/ImwWindowManager.h"
 
@@ -41,7 +42,7 @@ const char* clipboard_get(ImGuiContext*) {
     // Another process may hold the clipboard open for a few milliseconds; retry briefly.
     for (int attempt = 0; attempt < 8; ++attempt) {
         if (!::OpenClipboard(nullptr)) {
-            ::Sleep(4);
+            precise_sleep(0.004);
             continue;
         }
         HANDLE h = ::GetClipboardData(CF_UNICODETEXT);
@@ -66,7 +67,7 @@ void clipboard_set(ImGuiContext*, const char* text) {
     const SIZE_T bytes = w.size() * sizeof(wchar_t);
     for (int attempt = 0; attempt < 8; ++attempt) {
         if (!::OpenClipboard(nullptr)) {
-            ::Sleep(4);
+            precise_sleep(0.004);
             continue;
         }
         ::EmptyClipboard();
@@ -104,6 +105,33 @@ void install_win32_clipboard_all(ImWindow::ImwWindowManager& mgr) {
         ImWindow::ImwPlatformWindow* pw = secondaries[i];
         if (pw) install_win32_clipboard(pw->GetContext());
     }
+}
+
+void* window_monitor(void* hwnd) {
+    if (!hwnd) return nullptr;
+    return reinterpret_cast<void*>(::MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST));
+}
+
+int window_refresh_rate_hz(void* hwnd) {
+    if (!hwnd) return 0;
+    const HMONITOR mon = ::MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTONEAREST);
+    if (!mon) return 0;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!::GetMonitorInfoW(mon, &mi)) return 0;
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    if (!::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return 0;
+    const int hz = static_cast<int>(dm.dmDisplayFrequency);
+    return hz > 1 ? hz : 0;
+}
+
+bool wait_for_message_or_timeout(double seconds) {
+    const DWORD ms = seconds > 0.0 ? static_cast<DWORD>(seconds * 1000.0 + 0.5) : 0;
+    // Only wake for real input messages (QS_INPUT) so WM_PAINT / timer noise does not spin
+    // the idle power-saver loop.
+    const DWORD r = ::MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_INPUT, MWMO_INPUTAVAILABLE);
+    return r == WAIT_OBJECT_0;
 }
 
 } // namespace dntui

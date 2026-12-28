@@ -88,6 +88,7 @@ struct FxSubMesh {
     std::vector<float> pos; // expanded triangle list, 9 floats per triangle (x,y,z * 3)
     std::vector<float> uv;  // 6 floats per triangle (u,v * 3)
     std::string tex_name;
+    std::string fx_name; // SKN material shader filename (e.g. "Flat.fx", "DiffuseUVScroll.fx")
     float dr = 1.0f, dg = 1.0f, db = 1.0f, da = 1.0f;
     bool lit = false; // Diffuse.fx effect mesh needs lighting; Flat.fx does not
     // DiffuseUVScroll* materials (game PS 102994 / PS 103239): the diffuse UV is offset by
@@ -198,9 +199,9 @@ public:
     // (caller drives the ANI clock). populates snapshot, returns it.
     FxFrame advance(float dt_seconds, float override_frame = -1.0f, int anim_frame_count = 0);
 
-    // Evaluates the current live instances at `frame` without triggering new spawns or touching
-    // the clock (EffectSystem.evaluate). Does not mutate fade or lifetime state except the
-    // per-evaluate fade decrement (same as the reference).
+    // Evaluates the current live instances at `frame` without triggering new spawns or
+    // touching the clock (EffectSystem.evaluate). Fade alpha is computed from the frame
+    // timeline (not decremented per call), so results are independent of GUI update rate.
     FxFrame evaluate(float frame);
 
     // --- Queries -----------------------------------------------------------------------------

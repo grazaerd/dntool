@@ -41,6 +41,7 @@ namespace ImWindow
 		bool								IsMainWindow() const;
 		virtual ImVec2						GetPosition() const;
 		virtual ImVec2						GetSize() const;
+		virtual void*						GetWindowHandle() const;
 		virtual ImVec2						GetNormalPosition() const;
 		virtual ImVec2						GetNormalSize() const;
 		virtual bool						IsWindowMaximized() const;
@@ -69,6 +70,10 @@ namespace ImWindow
 		void								SetContext(bool bCopyStyle);
 		void								RestoreContext(bool bCopyStyle);
 		static bool							IsContextSet();
+
+		// Synchronous resize support: paint and present this platform window at a new size
+		// before the OS window adopts that size (called from WM_NCCALCSIZE).
+		bool								RepaintNowAtSize(int iWidth, int iHeight);
 	protected:
 		virtual void						PreUpdate();
 		virtual void						PreRender();
@@ -101,6 +106,10 @@ namespace ImWindow
 		ImVec2								m_oMovingStartPos;
 		bool								m_bMoving;
 		EPlatformWindowHoveredArea			m_eHoveredArea;
+		bool								m_bHasSizeOverride;
+		ImVec2								m_oSizeOverride;
+		bool								m_bPaintedSynchronously;
+		bool								m_bInSynchronousRepaint;
 	};
 
 	typedef ImVector<ImwPlatformWindow*> ImwPlatformWindowVector;

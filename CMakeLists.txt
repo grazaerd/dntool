@@ -26,6 +26,7 @@ set(DNTOOLS_SOURCES
             src/ui/log_view.cpp
             src/ui/platform_win32.cpp
             src/ui/persist.cpp
+            src/ui/precise_sleep.cpp
             # PAK / EwAF256 / libdeflate core
             src/pak/aes256.cpp
             src/pak/ewaf256.cpp
@@ -94,6 +95,8 @@ foreach(target dntools dntools_cli)
     target_link_libraries(${target} PRIVATE ImWindow)
     target_link_libraries(${target} PRIVATE d3d11)
     target_link_libraries(${target} PRIVATE dxgi)
+    target_link_libraries(${target} PRIVATE dcomp)
+    target_link_libraries(${target} PRIVATE winmm)
     target_link_libraries(${target} PRIVATE d3dcompiler)
     target_link_libraries(${target} PRIVATE libdeflate_static)
     target_link_libraries(${target} PRIVATE ole32)

@@ -167,7 +167,7 @@ Covers `src/pak/shader_pack.*` and the `dntools.exe shaders <file.dat> [outDir]`
 | Totals | ALL PASS — **13,128 checks / 0 failures** |
 
 ## 12. UI state persistence — `test\persist_test.cpp`
-Covers `src/ui/persist.{hpp,cpp}` and the integration in `app::runApp` (`src/ui/app.cpp`). Build: core `-DDNTUI_PERSIST_NO_IMWINDOW`; integration `-DDNTUI_PERSIST_TEST_IMWINDOW` linked against `libImWindow.a`/`libimgui.a` (see `BUILD.md`).
+Covers `src/ui/persist.{hpp,cpp}` and the integration in `app::runApp` (`src/ui/app.cpp`). Build: core `-DDNTUI_PERSIST_NO_IMWINDOW`; integration `-DDNTUI_PERSIST_TEST_IMWINDOW` linked against `libImWindow.a`/`libimgui.a` with `-ldcomp` (see `BUILD.md`).
 
 | Area | Verified result |
 |---|---|
@@ -438,3 +438,232 @@ Verification:
   track width (~136 px) was hit (rect slid to 1201..1337); after the fix the window stops at 480 px wide with the
   right edge anchored (steps 1..17 shrink 969 -> 489, steps 18..30 stay at `820..1300`, w=480, cursor
   841..1201; `drag_left_test2.ps1`), and `HTLEFT` is returned for the outer 0..6 px.
+
+## 23. No-flicker live resize (composition swap chain + DirectComposition) (2026-12-28)
+
+Research: `bigfatbrowncat/noflicker_directx_window` (README + `main.cpp`, `D3DContextBase.cpp`, `D3DContext_DX11.cpp`,
+`DCompContext.cpp`) and [issue #1](https://github.com/bigfatbrowncat/noflicker_directx_window/issues/1). The reference
+solution uses `CreateSwapChainForComposition` + a DirectComposition visual on a `WS_EX_NOREDIRECTIONBITMAP` window and
+resizes/draws/presents inside `WM_NCCALCSIZE` (`Present(0, DXGI_PRESENT_RESTART)` + `Present(1, DXGI_PRESENT_DO_NOT_SEQUENCE)`,
+Intel iGPU `WaitForVBlank` workaround). Issue #1 reports that `DwmFlush()`, `DCompositionWaitForCompositorClock()`,
+`IDXGIOutput::WaitForVBlank()` alone or disabling vsync didn't reliably remove the flicker for everyone and that UWP
+resize synchronization (`GetResizeDCompositionSynchronizationObject` + `SynchronizedCommit`) isn't applicable to D3D
+swap chains; a fork/clone directly using `Commit()` on the swap chain visual also had no effect. Implemented the
+reference technique in the local `lib/ImWindow` (patch 5, see `IMWINDOW_BUILD.md` / `IMWINDOW_GUIDE.md` §8.1):
+- `EasyWindow` gains `E_FLAG_NO_REDIRECTION_BITMAP` (adds `WS_EX_NOREDIRECTIONBITMAP` in `CreateWindowEx`; verified
+  `SetWindowLongPtr(GWL_EXSTYLE, ex | 0x200000)` at runtime leaves the style at `0x110` = ignored) and an
+  `OnNcCalcSize` callback fired from `WM_NCCALCSIZE` before returning 0 (after the maximized border inset).
+- `ImwPlatformWindowEasyWindow::OnBeforeClientSize` → `ImwPlatformWindowDX11::OnBeforeClientSize` (guarded against
+  in-frame `WithinFrameScope` / `IsContextSet`) → `ResizeSwapChain` → `ImwPlatformWindow::RepaintNowAtSize(w,h)`
+  (synchronous `Paint` + `PostPaint` + `Render` with a `GetSize()` override for the uncommitted size).
+- `ImwWindowManager::Paint` skips the duplicate frame (`m_bPaintedSynchronously`), `WasResizedSynchronously()` lets
+  `app::runApp` skip `Sleep(16)` during live resize.
+- `ImwPlatformWindowDX11` uses `CreateSwapChainForComposition` (`BufferCount=2`, `FLIP_SEQUENTIAL`,
+  `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_IGNORE`) + `DCompositionCreateDevice(NULL, IID_IDCompositionDevice)`
+  target/visual for non-drag-preview windows; drag preview keeps the legacy 1-buffer BitBlt chain; `dcomp` linked.
+- `ImwWindowManagerDX11`: `CreateDXGIFactory1(IDXGIFactory2)`, `D3D11_CREATE_DEVICE_BGRA_SUPPORT`, Intel adapter output
+  lookup + `SyncIntelOutput()` (`WaitForVBlank`) before the resize present.
+
+Verification:
+- Build: `cmake --build build-release` succeeds for both `dntools.exe` and `dntools-cli.exe` (3,500,544 bytes each).
+  `llvm-objdump -p build-release/dntools.exe` imports: `D3DCOMPILER_47.dll`, `ole32.dll`, `KERNEL32.dll`, `USER32.dll`,
+  `SHELL32.dll`, `dxgi.dll`, `d3d11.dll`, `dcomp.dll`, `api-ms-win-crt-*` (still no libc++/libunwind DLLs).
+- Window path: main window `GetWindowLongPtr(GWL_EXSTYLE)` = `0x200110` (`WS_EX_NOREDIRECTIONBITMAP` set at creation);
+  hidden drag preview = `0x80010` (legacy path). DComp creation steps all returned `S_OK` (factory QI, composition swap
+  chain, `DCompositionCreateDevice`, `CreateTargetForHwnd`, `CreateVisual`, `SetRoot`, `SetContent`, `Commit`).
+  Empty GUI and `Resource09.pak` + `resource\ext\npctable.dnt` render correctly through DComp
+  (`dntool_dcomp_start.png`, `flicker_static.png`).
+- Bottom-right live resize (simulated `WM_NCLBUTTONDOWN HTRIGHT/HTBOTTOMRIGHT` + cursor moves + `WM_MOUSEMOVE` +
+  `WM_LBUTTONUP`): 15 steps 1000x700 → 1300x925, per-step `SendMessage` 10/16–18 ms (vblank-paced), window matches
+  cursor, content re-laid out (`dntool_resize_after.png`).
+- Left-edge live resize (the reported repro: outermost left edge dragged right then back, right edge anchored):
+  window 1500x850 at (120,100), `HTLEFT`, 30 steps right (122..362 px) then 30 back; total 60 steps completed, width
+  1500→1250→1500, timing 0–44 ms per step (mostly 9–19 ms, vblank wait + loop phase). Desktop recording via
+  `J:\ffmpeg\bin\ffmpeg.exe -f gdigrab -framerate 60 -offset_x 80 -offset_y 80 -video_size 1700x940 -i desktop`
+  (`J:\Temp\opencode\flicker_rec.mp4`, `flick_sheet.png`): pixel analysis of frames 20–120 found window left x
+  moving smoothly 40 → 274 → 42 px, width following the left edge smoothly (1500 → 1266 → ~1500) with no
+  black-title pixels and no width jumps/seams
+  (the earlier recording was blocked by the user and redone with DNTool foregrounded).
+- Maximize / restore / close (external `ShowWindow(SW_MAXIMIZE)`/`SW_RESTORE`): maximized `zipped=True`,
+  win `-8,-8,1928,1058`, client `1920x1050`, `ex=0x200110`; restored `zipped=False`, win `234,234,1834,1134`,
+  client `1600x900`; content rendered correctly maximized (`dntool_dcomp_max.png`); `WM_CLOSE` → exit code 0, state
+  file saved.
+- Persistence tests rebuilt with `-ldcomp` in `J:\Temp\opencode\persist_build\`: `persist_test.exe` 250 checks / 0
+  failed; `persist_test_imw.exe` (real `ImwWindowManagerDX11` composition windows) 382 checks / 0 failed.
+- Artifacts: `J:\Temp\opencode\dntool_dcomp_start.png`, `dntool_resize_after.png`, `dntool_leftresize_after.png`,
+  `dntool_dcomp_max.png`, `flicker_static.png`, `flicker_rec.mp4`, `flick_sheet.png`, `dntool_state_maxtest.json`,
+  `dntool_state_flicker_test.json`.
+
+## 24. Precise `Sleep` wrap + DComp single-present / grow-only-buffer refinement (2026-12-28)
+
+Follow-up after the RTSS/MSI Afterburner OSD showed 261 FPS / 17.1 ms after a left-edge resize and the user pointed
+to compose-rust #164 / PR #1176 / apkipa DCompSync gist. Root causes found by reading compose-rust #164/#157/#1175 and
+by recording `dntools.exe` with the OSD visible:
+- The old double-present resize path (`Present(0,RESTART)` + `Present(1,DO_NOT_SEQUENCE)`) made the OSD count 200+
+  FPS/weird frametimes and still exposed black strips on the opposite edge when shrinking from the left edge, because
+  a smaller clip presented inside the old larger `WS_EX_NOREDIRECTIONBITMAP` window leaves an uncovered transparent
+  area (also documented in compose-rust #164 and #1175).
+- compose-rust #164 design applied: composition swap chain (2 buffers, flip-sequential, BGRA, `DXGI_SCALING_STRETCH`
+  — required by `CreateSwapChainForComposition`; `DXGI_SCALING_NONE` fails with the swap-chain error dialog), single
+  `Present(0,0)` then `visual->SetClip(0,0,w,h)` + `Commit()` + `WaitForCommitCompletion()` +
+  `DCompositionWaitForCompositorClock(0,NULL,17)` (dynamic from `dcomp.dll`; pre-Win11 dynamic
+  `dwmapi.dll!DwmFlush` fallback; no `dwmapi.dll` import). The apkipa gist's `SynchronizedCommit`/XAML Islands
+  approach was not used (requires XAML Islands/manifest and undocumented user32 ordinals).
+- Grow-only buffer + deferred shrink: `ResizeSwapChain` never shrinks the composition buffer; the visual clip follows
+  the logical `DisplaySize`. `OnBeforeClientSize` grows in `WM_NCCALCSIZE` (present before the window grows; old
+  smaller window clips the larger visual) but defers shrink/mixed resizes (`m_bPendingDeferredResize`) to `WM_SIZE` →
+  `OnClientSize`, which calls `RepaintNowAtSize` after the window rect shrank; the old larger buffer covers the window
+  in between so no transparent strip can appear. In-frame maximize keeps the guarded fallback path.
+- Precise sleep: `src/ui/precise_sleep.{hpp,cpp}` from blat-blatnik/Snippets `precise_sleep.c` (high-resolution
+  waitable timer path only; legacy `else` Sleep-slice fallback removed as requested, target Win10 1803+/22H2+).
+  v1 of this change used CMake `-Wl,--wrap=Sleep -Wl,--wrap=__imp_Sleep`; the follow-up (§25) replaced every project
+  `Sleep` call directly with `dntui::precise_sleep` and removed the wrap flags. `winmm` stays linked for
+  `timeGetDevCaps`/`timeBeginPeriod`.
+
+Verification (all on the rebuilt `build-release\dntools.exe`, real mouse drag via `mouse_event`, MSI
+Afterburner/RTSS OSD visible in the captured desktop):
+- Precise sleep standalone (`sleeptest.cpp` + `precise_sleep.cpp` with `-lwinmm -Wl,--wrap=Sleep -Wl,--wrap=__imp_Sleep`):
+  `Sleep(1)` = 1.031, 1.000, 1.000, 1.000, 1.000 ms; `Sleep(16)` = 16.000 ms (default un-wrapped `Sleep(1)` is
+  ~15 ms). CMake build uses the wrap flags on both `dntools`/`dntools_cli` (`build.ninja` LINK_FLAGS confirmed).
+- Startup/imports: `llvm-readobj --coff-imports dntools.exe`: `WINMM.dll` present; `dcomp.dll` imports only
+  `DCompositionCreateDevice` (`DwmFlush` is dynamic, no `dwmapi.dll` import). Size 3,502,592 bytes each.
+- Left-edge real drag with OSD, DNTool window 1500x850 at (120,100), `Resource09.pak` + `npctable.dnt`,
+  80px right then back (`flicker_rec4.mp4` 60 fps gdigrab): frame analysis of 180 frames found **0** right-edge
+  black-gap frames (columns 1525–1538 stayed at background luminance 27 during every frame; earlier
+  `flicker_rec3.mp4` with the per-step shrink had black right-edge columns for 10 frames during the shrink, and the
+  original double-present `flicker_rec.mp4` also had occasional 1–2 frame gaps). Window content/edge positions tracked
+  smoothly (xL 40→~123→45, xR constant 1539). `flicker4_after.png`: OSD shows **55 FPS / 17.1 ms** after drag;
+  `osd_sheet4.png` sampled at 12 fps through the drag shows **51–55 FPS** for every frame, never 200+.
+- `persist_test_imw` rebuilt with `-ldcomp -ldwmapi` against the current `libImWindow.a`: 382 checks / 0 failed
+  (core 250/0 unchanged). Final `dntools.exe` smoke: main window `ex=0x200110`, `ShowWindow(SW_MAXIMIZE)` →
+  `IsZoomed=true`, restore → `false`, `WM_CLOSE` → exit code 0, state file written (1,530 bytes), `dntools-cli help x`
+  OK. Artifacts: `J:\Temp\opencode\flicker_rec4.mp4`, `osd_sheet4.png`, `flicker4_after.png`,
+  `sleeptest.cpp`, `sleeptest.exe`.
+
+## 25. Direct `precise_sleep` replacement, dynamic monitor-refresh pacing, idle power saver (2026-12-28)
+
+Follow-up requested: replace every project `Sleep` with the precise sleep, drop the hardcoded 16 ms (60 FPS) in
+favour of the refresh rate of the monitor the window is on (moving to another monitor updates it), and enable ImGui
+power saving.
+- **Precise sleep direct calls:** `src/ui/precise_sleep.{hpp,cpp}` now exports only
+  `dntui::precise_sleep(seconds)` (thread-local high-resolution waitable timer per thread, `timeGetDevCaps` /
+  `timeBeginPeriod` / `QueryPerformanceFrequency` initialized once, no legacy Sleep fallback). CMake no longer passes
+  `-Wl,--wrap=Sleep`/`--wrap=__imp_Sleep` and the `__wrap_*` exports were removed. All project `Sleep` call sites were
+  replaced: `app.cpp` main loop, `platform_win32.cpp` clipboard retry `0.004 s`, `audio_player.cpp` waveOut waits
+  `0.001 s`. Grep confirms no remaining `Sleep(` call in `src/` (only a comment in `precise_sleep.hpp`).
+  Standalone `sleeptest2.cpp`: `dntui::precise_sleep(0.016)` = 16.017 / 16.000 / 16.000 / 16.000 / 16.000 ms.
+- **Dynamic monitor refresh pacing:** `platform_win32.cpp` adds `window_monitor` (`MonitorFromWindow`),
+  `window_refresh_rate_hz` (`GetMonitorInfoW` device name + `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`), and
+  `wait_for_message_or_timeout` (`MsgWaitForMultipleObjectsEx(..., QS_INPUT, MWMO_INPUTAVAILABLE)`);
+  `ImwPlatformWindow::GetWindowHandle()` (base NULL, EasyWindow override returns `EasyWindow::GetHandle()`).
+  `runApp` uses a deadline-based loop (`nextFrame += period`), re-queries the monitor when `HMONITOR` changes and once
+  per second, and calls `dntui::precise_sleep` for the remaining frame time. `moninfo.exe` on this machine:
+  `\\.\DISPLAY2` rect 0,0–1920,1080 = **100 Hz primary**; `\\.\DISPLAY1` rect 1920,0–3840,1080 = **60 Hz**.
+  Verified with `dntools.exe` + MSI Afterburner/RTSS OSD:
+  - window at (100,100) on DISPLAY2 (100 Hz), continuous mouse input: OSD **96 FPS / 9.9 ms**
+    (`J:\Temp\opencode\dyn_100hz.png` / `_osd.png`);
+  - moved while running to (2000,100) on DISPLAY1 (60 Hz), continuous mouse input: OSD **58 FPS / 16.4 ms**
+    (`dyn_60hz.png` / `_osd.png`).
+- **Idle power saver:** local Dear ImGui 1.91.9 has no built-in `ImGuiConfigFlags_EnablePowerSavingMode` (PR #2749
+  was not merged; `SkipRefresh` is experimental and explicitly discouraged by ocornut), so the equivalent app-level
+  idling was implemented in `runApp`: input activity = hash of the main window's ImGuiIO mouse pos/buttons/wheel/keys/
+  WantTextInput; `DntApp::wantsContinuousFrames()` = pack/repack job running or 3D mesh/ACT playing. After 1 s without
+  input and no continuous work (or when minimized), target FPS drops to 5 and the loop blocks in
+  `wait_for_message_or_timeout` on `QS_INPUT` (so WM_PAINT/timer noise cannot spin the loop; an earlier `QS_ALLINPUT`
+  attempt spun at 95% CPU and was fixed). Mouse/keyboard input wakes the wait immediately and restores full monitor
+  refresh pacing. Verified: idle `dyn_idle3.png` OSD **5 FPS / 201.1 ms** (after waiting >1 s), moving the mouse →
+  `dyn_active3.png`/`dyn_100hz.png` resumes 96–100 FPS; 1 s grace and `WantTextInput`/hero animation keep 3D/ACT views at
+  full rate (`wantsContinuousFrames`).
+- **Left-edge drag regression check** with the dynamic loop (`flicker_rec6.mp4`, 240 frames, real mouse drag on
+  `dntools.exe`): trajectory xL 40→123→47, right edge constant 1539; 239/240 frames clean, one transient right-edge
+  dark frame at frame 123 (drag start) — consistent with the rare compose-rust #1175 1-frame race; earlier rec4 had 0.
+- **Tests/smoke:** `persist_test_imw` rebuilt against current `libImWindow.a`: **382 / 0**; final `dntools.exe`
+  smoke `ex=0x200110`, maximized `IsZoomed=true`, restored false, `WM_CLOSE` exit code 0, state saved; build targets
+  `dntools.exe`/`dntools-cli.exe` rebuilt (imports: `WINMM.dll`, `dcomp.dll` only `DCompositionCreateDevice`, no
+  `dwmapi.dll`). Test build commands updated: `audio_test.cpp` and `ui_smoke.bat` now include
+  `src/ui/precise_sleep.cpp` and `-lwinmm`. Artifacts: `sleeptest2.cpp/.exe`, `moninfo.cpp/.exe`, `dyn_idle3.png`,
+  `dyn_active3.png`, `dyn_100hz*.png`, `dyn_60hz*.png`, `flicker_rec6.mp4`.
+
+## 26. Animation timeline independent of GUI FPS (2026-12-28)
+
+Follow-up requested: animation and anything related to it must not depend on GUI FPS (5 FPS power saver, 60 Hz,
+100 Hz, frame drops).
+- **Playhead (`src/ui/app.{hpp,cpp}`):** `draw3DCanvas` no longer uses `ImGui::GetIO().DeltaTime` to advance
+  `m_meshFrame`. It keeps a `std::chrono::steady_clock` timestamp (`m_viewerLastWallTime` / `m_viewerWallTimeValid`,
+  reset in `clearViewer`), computes `wallDelta` from real elapsed time each frame, and advances
+  `m_meshFrame += wallDelta * 60.0` while playing (wrap uses `fmod` + `m_meshFxSeek` + `m_audioSched->on_loop_wrap`).
+  The ACT sound scheduler (`update_frame_position`) and FX timeline (`m_effectSystem.update/set_time`) receive the
+  same wall-clock frame. Camera WASD/QE fly uses `wallDelta` clamped to 0.25 s instead of `io.DeltaTime`.
+- **FX fade (`src/viewers/effect_system.{hpp,cpp}`):** signal-80 linear fade no longer decrements
+  `fade_frames_left -= 1.0f` once per `evaluate()` call (which made fades last fewer seconds at 100 Hz and longer at
+  30 Hz). `Instance` now stores `fade_stop_frame` (the stop signal's start frame) and `evaluate(frame)` computes
+  `elapsed = frame - (fade_stop_frame - 1)`, `fade_frames_left = max(0, total - elapsed)`,
+  `fade_mul = clamp01(left / total)` (first decrement still at the stop frame → `(T-1)/T`, matching the reference
+  60 fps per-frame countdown at integer frame steps, but independent of evaluate call count / GUI FPS and deterministic
+  on fresh seek). FX particle/EFF evaluation was already analytic in absolute timeline frames and
+  `trigger_crossing(prev_frame, frame)` fires all crossed signals on large frame steps.
+- **Verification:** `test\fx_test.cpp` rebuilt and run (no fixture changes): **262 checks / 0 failures**, including
+  OverLine/ThorHammer exact reference runtime matches, sig79/80 fade/stop checks (`(T-1)/T` at stop, removed after
+  `totalFrame`, fades out), signal crossing and DX11 render checks. `dntools.exe`/`dntools-cli.exe` rebuilt
+  (`cmake --build build-release`). Source check: no `ImGui::GetIO().DeltaTime` use left in `draw3DCanvas` animation
+  path (`grep DeltaTime src/ui/app.cpp` only camera/persist unrelated if any; playhead uses `wallDelta`).
+
+## 27. Animation loop stuck-at-end fix + Loop checkbox (2026-12-28)
+
+User report: "the animation looping is bugging — sometimes it's stuck on end frame and if I move anything
+(mouse/keyboard) it plays". Cause found in the viewer toolbars: before `draw3DCanvas` advances the playhead,
+the frame slider code ran `if (m_meshFrame > maxF) m_meshFrame = maxF;` (maxF = fc-1) on **every** frame, even
+while playing. At monitor refresh rates where the real-time step per GUI frame is slightly under 1 timeline frame
+(e.g. 100 Hz: 0.6 frame/frame; or 60 Hz with wall delta 16.4 ms = 0.984 frames), the frame advanced from fc-1 to
+fc-1+0.98, was clamped back to fc-1 on the next toolbar pass, and never reached `fc` to wrap — playback stuck on the
+end frame until a hitch/input made one step exceed the remaining fraction and wrap.
+- Fix: slider clamp is now `if (!m_meshPlaying && m_meshFrame > maxF) m_meshFrame = maxF;` in both mesh viewer and
+  ACT viewer; while playing the playhead is free to sit between fc-1 and fc and wraps via `fmod` (wall-clock step
+  can be any size). Slider dragging still pauses and seeks within `0..fc-1`.
+- **Loop checkbox:** `m_meshLoop` (default ON) added to both the mesh viewer Row 2 (after Play/Pause) and ACT viewer
+  Row 1 (after Restart). Tooltip: "Loop animation/action at the end (off: stop at last frame)".
+  - Loop ON: existing wrap (`m_meshFrame = fmod(frame, fc)`, FX seek, audio `on_loop_wrap`).
+  - Loop OFF: on reaching `fc`, clamp to `fc-1`, set `m_meshPlaying = false`, pause audio (`ActAudioScheduler::pause`)
+    and stop; FX/mesh remain at the last frame. Pressing Play at the end restarts from frame 0 (and `m_meshFxSeek`
+    + audio start at 0); Restart still replays from frame 0.
+  - **Loop ON while stopped at the end frame** (`loopToggled` from `ImGui::Checkbox` only): immediately restarts
+    playback from frame 0 (`m_meshPlaying = true`, `m_viewerWallTimeValid = false`, FX seek, audio start at 0).
+    Manual pause at the last frame with Loop already ON is not affected (stays paused).
+- Rebuilt `build-release\dntools.exe` / `dntools-cli.exe`; `fx_test` 262/0 unchanged; docs updated.
+
+## 28. EFF ice-wave ring rendered black (RenderDoc EID 100 diagnosis + fix, 2026-12-28)
+
+Report: `dntools_2026.12.28_04.38.05_frame5691.rdc` EID 100 shows a black ring while its bound texture
+`FX:jw_icewave_g_03.dds` is normal.
+- **Capture evidence (2D Render Target 112, 1323x755):** EID 100 is the 2nd mesh-card draw of
+  `jw_icewave_big_g_03.eff` (`JW_IceWave_G_03.skn`, 96 indices) with PS `uTex = FX:jw_icewave_g_03.dds` and blend
+  `SrcAlpha + One [REV_SUBTRACT]` (raw EFF elem1 `blendOP=3 srcBlend=5 destBlend=2`). The layer itself subtracts
+  `R/G` (color track `0,0,0 -> 0.573,0,0.055`) and is not what paints pure black.
+- **Root cause:** the final black pixels are written by the sibling EFF elements (EID 94, 118, 142, ... =
+  elem0 raw `blendOP=1 srcBlend=3 destBlend=5` -> `SrcColor + SrcAlpha [ADD]`) whose element color is
+  `(0.725,0.725,0.725)` with alpha keys `0.002..0.005`. Our FX shader had `alpha_modulate` (`c.rgb *= c.a` when
+  `src_blend == ONE` or `SRC_COLOR`); this made the source `~tex*0.725*0.003` (virtually zero), then hardware
+  `SRC_COLOR` squared it to 0 and `dst * SRCALPHA (0.003)` also cleared the 0.2 gray background -> pure black ring.
+  The game's mesh-card shaders (PS 102666 `sample * cb0[1]`; PS 102994 `diffuse = t0 * color`) do **not** multiply
+  RGB by alpha; game capture cb0[1] values (e.g. rgb 0.998 with alpha 0.525) are not premultiplied.
+- **Fix (`src/viewers/mesh_renderer.cpp`):** EFF mesh cards set `batch.alpha_modulate = false` (particles keep
+  their existing behavior). With the game-accurate shader output, elem0 produces `(tex*0.725)^2 + dest*0.003`
+  bright cyan additive while elem1 subtracts the ice tint, matching the game blend states.
+- **Verification:** rebuilt `build-release\dntools.exe` / `dntools-cli.exe`; `test\fx_test.cpp` rebuilt and run:
+  **262 checks / 0 failures** (render part: frame 250 non-bg 99,281 / diff 96,021, bump pass 232 frames, resize
+  roundtrip diff 0, re-init diff 0). Docs updated.
+
+## 29. Game shader integration (`dnshaders2.dat` SHD1) + EID 179 particle alpha fix (2026-12-28)
+
+Request: use the game's actual compiled shaders from `dnshaders2.dat` instead of hand-written HLSL, mapping each FX/material through IDA RE.
+- **Capture → SHD1 checksum mapping** (RenderDoc game capture `L:\New folder\here-frame13253.rdc` vs extracted SHD1 entries): `PS 102666` = `059_fs_flat.bin`, `VS 68750` = `118_vs_default.bin` (EID 100 ice-wave card), `PS 69973` = `086_fs_particle.bin`, `VS 69971` = `144_vs_particle.bin` (EID 179 particle sprite, texture `eye_zun_t_fire06_gray.dds`, color `(0.3098,0.1749,0.1749,0.015)`, blend `ONE + SRC_COLOR`); other names mapped: `fs_particle_bump`=87, `fs_flatuvscroll`=60, `fs_flatuvscrollturbulence`=61, `fs_diffuseuvscroll`=48, `_tiling`=49, `_tiling_rim`=50, `_rim`=51, `fs_decal`=25, `fs_decal_pointlight`=26, `vs_decal`=116, `vs_decal_pointlight`=117, `vs_particle_iterate`=150, `vs_particle_bump`=145, `vs_particle_bump_iterate`=147.
+- **IDA RE:** `BGFXBridge::LoadCompiledShaderPack` (`0x140ba8950`) loads `DnShaders2.dat`; `sub_140BA9B10` maps SKN `*.fx` names to shader pairs (`Flat.fx` → `vs_default` + `fs_flat`, `FlatUVScroll.fx` → `fs_flatuvscroll`, `Particle.fx` → `vs_particle*` + `fs_particle`/`fs_particle_bump`, `DiffuseUVScroll*.fx` → `fs_diffuseuvscroll*`, `Decal.fx` → `vs_decal` + `fs_decal`); `CEtBillboardEffectEmitter::CreateEmitterBuffer` (`0x140bea3b0`) confirms the 44-byte game particle vertex layout.
+- **Implementation (`src/viewers/mesh_renderer.{hpp,cpp}`, `effect_system.*`, `ui/app.cpp`):** `set_shader_pack_provider(ShaderPackProvider)` resolves `resource\sharedeffect\dnshaders2.dat` through `Workspace::readAssetBytes`; `load_game_shaders()` lazily parses the SHD1 pack and creates the client DXBC shaders. EFF mesh cards use game `vs_default` (identity matrices, CPU NDC projection, 2208-byte cbuffer, 32-byte POSITION/NORMAL/TEXCOORD0 layout) + game PS selected from `FxSubMesh::fx_name` (`fs_flat`, `fs_flatuvscroll`, `fs_diffuseuvscroll`, `fs_diffuseuvscrolltiling`). Particle quads use a separate `kGameSpriteVS` adapter (VS output fields in exact `fs_particle` input order: SV_Position, COLOR, TEXCOORD7, FOGFACTOR, TEXCOORD0, TEXCOORD1) + game `fs_particle`/`fs_particle_bump` with a 2048-byte PS cbuffer (`u_alphaRef4 = 1/255`). The original `kFxVS`/`kFxPS` built-in pair is untouched for decals / fallback variants, avoiding the D3D11 VS-out vs PS-in semantic-order signature mismatch that previously caused nondeterministic reads. Blends whose source factor ignores alpha (`ONE`/`SRC_COLOR`) upload a cached premultiplied-alpha DDS texture variant and premultiply vertex RGB so alpha-masked particles (EID 179) remain masked. Decals, `DiffuseEmissiveUVScroll`, rim/turbulence variants and missing-pack cases keep built-in HLSL.
+- **Blend mapping verified:** PTC raw `src`/`dst` are zero-based D3D9 enums (`1=ONE`, `2=SRC_COLOR`, `4=SRC_ALPHA`, `5=INVSRC_ALPHA`, `6=DEST_ALPHA→ONE`); EFF raw are 1-based.
+- **Verification:** rebuilt `dntools.exe` / `dntools-cli.exe` clean; `test\fx_test.cpp` (also gained the `shader_pack.cpp` link + `using_game_fx_shaders()` and immediate same-frame re-render checks) **268 checks / 0 failures**: game SHD1 shaders active, frame 20 non-bg 100,540 vs no-FX 2,289 (diff 99,124), frame 0 diff 3,543, frame 100 diff 58,584, frame 250 diff 94,356, resize roundtrip diff 0, immediate re-render diff 0, re-init diff 0, 0 blend-state failures. Docs updated.
+
+## 30. Right-click Extract in Files panel (2026-12-28)
+
+Request: add the missing Extract option on right-click in the PAK browser (selected file, folder, all files).
+- **Implementation (`src/ui/app.{hpp,cpp}`, `src/ui/app_state.{hpp,cpp}`):** `Workspace::listPrefix(prefix)` uses the sorted lowercase-path index for O(log n + k) prefix enumeration. Files-panel context menus now offer **Extract file...** on file rows and filter results (Win32 `save_file_dialog`, writes bytes via `pak::writeFileBytes`), **Extract folder...** on directory rows (`open_folder_dialog`, recursively extracts effective entries under `<dest>\<PAK path>` preserving structure; `..` path components rejected), and **Extract all files...** on the summary line / blank tree. Extraction runs on the shared background `JobState` + `m_jobThread` worker (like pack/repack), reports progress/summary to the log (`Extract finished: N file(s), B bytes (ms)`), and `jobRunning()` blocks PAK changes while running.
+- **Verification:** rebuilt `dntools.exe` / `dntools-cli.exe` clean; headless check on `Resource22.pak` + `Resource04.pak`: workspace 49,248 files, `listPrefix("resource\\particle\\")` → 29,119 entries with correct prefix, `listPrefix("")` → 49,248, extracted `resource\particle\0102.eff` (1,516 B) to the destination path and verified existence. Docs updated.
