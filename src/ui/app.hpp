@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ImWindow/ImwWindow.h"
@@ -45,6 +46,7 @@
 #include "viewers/skn.hpp"
 #include "viewers/ani.hpp"
 #include "viewers/mesh_renderer.hpp"
+#include "viewers/ui_layout.hpp"
 
 namespace ImWindow {
 class ImwWindowManagerDX11;
@@ -137,6 +139,19 @@ private:
     void releaseImageTexture();
     void drawImageView();
 
+    // UI layout viewer (.ui Eternity Engine UI File 0.3)
+    bool openUi(std::vector<std::uint8_t>& bytes, const std::string& fullPath);
+    void drawUiViewer();
+    void releaseUiTextures();
+    struct UiTextureEntry {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv = nullptr;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        bool failed = false;
+    };
+    const UiTextureEntry* getUiTexture(const std::string& name);
+
     // Mesh / skeleton animation (MSH + SKN + ANI + ACT)
     bool openMsh(std::vector<std::uint8_t>& bytes, const std::string& fullPath);
     void reloadMeshScene();
@@ -162,6 +177,21 @@ private:
     // Files
     void drawFileTreeDir(const DirNode& dir, const std::string& pathPrefix);
     void updateFilterResults();
+    // Filtered tree (keeps the directory hierarchy for search results)
+    struct FilterNode {
+        std::string name;
+        std::string path; // folder path with trailing '\'; root is ""
+        std::vector<std::unique_ptr<FilterNode>> dirs;
+        std::vector<FileNode> files;
+    };
+    struct FilterRow {
+        int depth = 0;
+        const FilterNode* dir = nullptr;
+        const FileNode* file = nullptr; // null for directory rows
+    };
+    void buildFilterTree();
+    void flattenFilterTree();
+    void flattenFilterNode(const FilterNode& dir, int depth);
     void extractFileDialog(const std::string& fullPath, const EntryRef& ref);
     void extractFolderDialog(const std::string& pathPrefix, const std::string& label);
     void startExtractJob(std::vector<std::pair<std::string, EntryRef>> items, const std::string& destRoot,
@@ -194,7 +224,7 @@ private:
     dnt::DntRelations m_relations;
     std::atomic<std::uint64_t> m_openGen{0};
 
-    enum class ViewerKind { None, Dnt, Text, Image, Mesh, Act, Default };
+    enum class ViewerKind { None, Dnt, Text, Image, Mesh, Act, Ui, Default };
     ViewerKind m_kind = ViewerKind::None;
     EntryRef m_currentRef;
     std::string m_currentPath;
@@ -230,6 +260,15 @@ private:
     ID3D11Texture2D* m_tex = nullptr;
     ID3D11ShaderResourceView* m_srv = nullptr;
     std::string m_imageInfo;
+
+    // UI layout viewer state (.ui)
+    std::optional<dnt::viewers::UiDocument> m_uiDoc;
+    std::string m_uiDir;
+    std::string m_uiSummary;
+    bool m_uiPreview = true;
+    bool m_uiShowHidden = false;
+    bool m_uiOutlines = false;
+    std::unordered_map<std::string, UiTextureEntry> m_uiTextures;
 
     // 3D mesh / animation viewer state
     dnt::viewers::MeshRenderer m_meshRenderer;
@@ -298,6 +337,10 @@ private:
     std::string m_lastFilter;
     std::vector<std::pair<std::string, EntryRef>> m_filterResults;
     bool m_filterTruncated = false;
+    std::unique_ptr<FilterNode> m_filterTree;
+    std::vector<FilterRow> m_filterRows;
+    std::unordered_set<std::string> m_filterCollapsed;
+    bool m_filterRowsDirty = true;
 
     // Pack / Repack dialogs
     bool m_requestPackDialog = false;

@@ -487,14 +487,43 @@ const Entry* PakFile::findIgnoreCase(std::string_view fullPath) const {
     return nullptr;
 }
 
+namespace {
+
+std::size_t hashPathBytes(std::string_view s) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return static_cast<std::size_t>(h ^ (h >> 32));
+}
+
+} // namespace
+
 std::vector<std::size_t> PakFile::effectiveEntryIndices() const {
+    const std::size_t n = mEntries.size();
     std::vector<std::size_t> result;
-    result.reserve(mEntries.size());
-    std::unordered_set<std::string_view> seen;
-    seen.reserve(mEntries.size());
-    for (std::size_t i = mEntries.size(); i-- > 0;) {
+    result.reserve(n);
+    if (n == 0) return result;
+    // Flat open-addressed hash set of entry indices (index+1 stored; 0 == empty). Avoids the
+    // per-node allocations of std::unordered_set<string_view> when building the workspace index.
+    std::size_t cap = 4;
+    while (cap < n * 2) cap <<= 1;
+    std::vector<std::uint32_t> table(cap, 0);
+    const std::size_t mask = cap - 1;
+    for (std::size_t i = n; i-- > 0;) {
         const std::string_view path = mEntries[i].fullPath;
-        if (seen.insert(path).second) {
+        std::size_t slot = hashPathBytes(path) & mask;
+        bool dup = false;
+        while (table[slot] != 0) {
+            if (mEntries[table[slot] - 1].fullPath == path) {
+                dup = true;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if (!dup) {
+            table[slot] = static_cast<std::uint32_t>(i + 1);
             result.push_back(i);
         }
     }
@@ -503,12 +532,24 @@ std::vector<std::size_t> PakFile::effectiveEntryIndices() const {
 }
 
 std::size_t PakFile::uniqueFileCount() const {
-    std::unordered_set<std::string_view> seen;
-    seen.reserve(mEntries.size());
+    const std::size_t n = mEntries.size();
+    if (n == 0) return 0;
+    std::size_t cap = 4;
+    while (cap < n * 2) cap <<= 1;
+    std::vector<std::uint32_t> table(cap, 0);
+    const std::size_t mask = cap - 1;
     std::size_t count = 0;
-    for (const Entry& e : mEntries) {
-        if (seen.insert(e.fullPath).second) {
-            ++count;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::string_view path = mEntries[i].fullPath;
+        std::size_t slot = hashPathBytes(path) & mask;
+        for (;;) {
+            if (table[slot] == 0) {
+                table[slot] = static_cast<std::uint32_t>(i + 1);
+                ++count;
+                break;
+            }
+            if (mEntries[table[slot] - 1].fullPath == path) break;
+            slot = (slot + 1) & mask;
         }
     }
     return count;

@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "pak/shader_pack.hpp"
+#include "ui/tracy_profiler.hpp"
 #include "viewers/ani.hpp"
 #include "viewers/dds.hpp"
 #include "viewers/effect_system.hpp"
@@ -2385,6 +2386,7 @@ void MeshRenderer::zoom_camera(Camera& camera, float notches) {
 // Rendering
 // =================================================================================================
 void MeshRenderer::render(const Camera& camera) {
+    DNTOOLS_TRACY_ZONE_N("MeshRenderer.render");
     Impl& m = *impl_;
     if (!m.initialized || m.context == nullptr) {
         m.error = "MeshRenderer::render: init() not called";

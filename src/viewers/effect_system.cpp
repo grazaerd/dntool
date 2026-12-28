@@ -23,6 +23,7 @@
 #include "viewers/effect.hpp"
 #include "viewers/material.hpp"
 #include "viewers/msh.hpp"
+#include "ui/tracy_profiler.hpp"
 #include "viewers/skeleton.hpp"
 #include "viewers/skn.hpp"
 
@@ -1355,6 +1356,7 @@ FxFrame EffectSystem::advance(float dt_seconds, float override_frame, int anim_f
 }
 
 FxFrame EffectSystem::evaluate(float frame) {
+    DNTOOLS_TRACY_ZONE_N("EffectSystem.evaluate");
     Impl& m = *impl_;
     m.last_frame = m.evaluate(frame);
     return m.last_frame;

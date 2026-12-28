@@ -404,4 +404,5 @@ __cmake_systeminformation
 
 # dntools build outputs
 build-release/
+build-profile/
 *.exe

@@ -6,6 +6,18 @@ project(dntools LANGUAGES C CXX RC)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Optional Tracy profiler instrumentation (https://github.com/wolfpld/tracy, vendored in
+# lib/tracy). OFF by default: normal builds do not compile, include or link any Tracy code and
+# the instrumentation macros in src/ui/tracy_profiler.hpp are no-ops. Configure with
+# -DDNTOOLS_ENABLE_TRACY=ON to build TracyClient and enable zones/frame marks; capture with
+# Tracy profiler or tracy-capture (default port 8086).
+option(DNTOOLS_ENABLE_TRACY "Enable Tracy profiler instrumentation (TracyClient)" OFF)
+
+# Generate CodeView debug info and .pdb symbol files next to dntools.exe / dntools-cli.exe
+# (default ON). The PDBs work with Windows debuggers, Tracy call-stack sampling (DbgHelp)
+# and other symbolizers. Disable with -DDNTOOLS_BUILD_PDB=OFF.
+option(DNTOOLS_BUILD_PDB "Generate CodeView debug info and .pdb files next to the executables" ON)
+
 # Always build statically linked binaries with full LTO: libc++, libc++abi, libunwind and
 # compiler-rt are linked into the executables (only Windows system DLLs remain imports).
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -flto=full")
@@ -54,6 +66,7 @@ set(DNTOOLS_SOURCES
             src/viewers/skeleton.cpp
             src/viewers/material.cpp
             src/viewers/mesh_renderer.cpp
+            src/viewers/ui_layout.cpp
             # Audio (MP3-in-WAV / OGG / WAV decoders, mixer, ACT signal-11 scheduler)
             src/audio/audio_decode.cpp
             src/audio/audio_player.cpp
@@ -67,6 +80,24 @@ add_executable(dntools WIN32 ${DNTOOLS_SOURCES} resources/app.rc)
 # Console-subsystem twin for scripts/automation/CLI use (same code, output pipes cleanly).
 add_executable(dntools_cli ${DNTOOLS_SOURCES} resources/app.rc)
 set_target_properties(dntools_cli PROPERTIES OUTPUT_NAME "dntools-cli")
+
+if(DNTOOLS_BUILD_PDB)
+    # Clang MinGW + ld.lld: emit CodeView into COFF objects (-g -gcodeview) and ask the
+    # linker to write a PDB. Works with the existing -flto=full and llvm-strip -s post-step
+    # (the PE debug directory / RSDS record survives stripping; code addresses are unchanged).
+    # CodeView is also applied to the static libraries linked into the executables (ImWindow,
+    # ImGui, libdeflate) so their functions appear in the PDB / Tracy sampling. IMPORTANT:
+    # do not pass plain `-g` on the command line for MinGW targets when building with PDBs —
+    # plain `-g` emits DWARF and LTO with a mix of DWARF + CodeView crashes ld.lld
+    # ("cannot debug circular reference to unnamed type"); use -gcodeview or let this option
+    # add it.
+    foreach(target dntools dntools_cli)
+        target_compile_options(${target} PRIVATE
+            "$<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-g;-gcodeview>")
+    endforeach()
+    target_link_options(dntools PRIVATE "-Wl,--pdb=${CMAKE_CURRENT_BINARY_DIR}/dntools.pdb")
+    target_link_options(dntools_cli PRIVATE "-Wl,--pdb=${CMAKE_CURRENT_BINARY_DIR}/dntools-cli.pdb")
+endif()
 
 # Post-build strip with llvm-strip -s so the shipped executables carry no symbol table.
 if(CMAKE_STRIP AND EXISTS "${CMAKE_STRIP}")
@@ -87,10 +118,32 @@ set(libdeflate "${CMAKE_CURRENT_SOURCE_DIR}/lib/libdeflate")
 add_subdirectory(${imwindow})
 add_subdirectory(${libdeflate})
 
+if(DNTOOLS_BUILD_PDB)
+    foreach(target ImWindow imgui libdeflate_static)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE
+                "$<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-g;-gcodeview>")
+        endif()
+    endforeach()
+endif()
+
+if(DNTOOLS_ENABLE_TRACY)
+    set(TRACY_ENABLE ON CACHE BOOL "Enable Tracy profiler client" FORCE)
+    set(TRACY_STATIC ON CACHE BOOL "Build Tracy as a static library" FORCE)
+    set(TRACY_ON_DEMAND ON CACHE BOOL "Only collect Tracy data after a server connects" FORCE)
+    set(TRACY_NO_FRAME_IMAGE ON CACHE BOOL "Disable Tracy frame image thread (not used)" FORCE)
+    add_subdirectory(lib/tracy)
+endif()
+
 foreach(target dntools dntools_cli)
     target_include_directories(${target} PRIVATE ${imwindow})
     target_include_directories(${target} PRIVATE ${libdeflate})
     target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+    if(DNTOOLS_ENABLE_TRACY)
+        target_compile_definitions(${target} PRIVATE DNTOOLS_ENABLE_TRACY=1)
+        target_link_libraries(${target} PRIVATE Tracy::TracyClient)
+    endif()
 
     target_link_libraries(${target} PRIVATE ImWindow)
     target_link_libraries(${target} PRIVATE d3d11)

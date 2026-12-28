@@ -15,7 +15,7 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
 
 - **PAK archives**
   - Open one or more `.pak` files, or a folder of PAKs. Duplicate paths are merged into one effective view
-    (last PAK wins, tombstones hidden).
+    (last PAK wins, tombstones hidden). All 32 client PAKs (313,445 merged files) load in ~0.22 s.
   - Files panel with a full-path filter and a lazily expanded directory tree.
   - Pack a folder into a PAK (libdeflate level 0-12, default 12; optional EwAF256 encryption with the default
     key `0x9BA1A303`).
@@ -50,6 +50,14 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
     ACT signal scheduling.
 - **Shader packs**
   - Inspect and extract SHD0/SHD1 compiled Dragon Nest shader packs with the `shaders` command.
+- **UI layout viewer**
+  - `.ui` files (Eternity Engine UI File 0.3) open in a Preview/Structure viewer with a design-space render
+    of dialog textures, template sprites, text from `uistring.xml`, and the full parsed dialog/template/control
+    dump.
+- **Optional profiling**
+  - Optional [Tracy](https://github.com/wolfpld/tracy) instrumentation (`-DDNTOOLS_ENABLE_TRACY=ON`, off by
+    default) with frame marks and zones around the UI panels, file loading, 3D/effect rendering and `.ui`/DNT
+    canvases.
 - **Desktop UI**
   - Docked Files, Viewer and Logs panels with visible splitters, dark theme, Korean font fallback, wrapped
     logs, and saved window layout and viewer settings between runs.
@@ -66,6 +74,11 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
 ImWindow, Dear ImGui and libdeflate are linked statically. Only Windows system DLLs (D3D11, DXGI,
 D3DCompiler, etc.) are needed at runtime, so the executables can be copied to another folder and run as-is.
 
+Tracy (`lib/tracy/`) is vendored for optional profiling, but `-DDNTOOLS_ENABLE_TRACY` is **OFF** by default
+and normal builds contain no Tracy code. Configure a separate tree with `-DDNTOOLS_ENABLE_TRACY=ON` to
+enable `TracyClient` and the instrumentation zones/frame marks (capture on port 8086 with Tracy profiler or
+`tracy-capture`).
+
 ## How to build
 
 From the project root, with `clang`, `clang++`, `cmake` and `ninja` on `PATH`:
@@ -80,7 +93,9 @@ cmake --build build-release
 Release builds compile and link with full LTO (`-flto=full`), statically link the C++ runtime, ImWindow, Dear
 ImGui and libdeflate (`-static -static-libgcc -static-libstdc++`), strip the binaries with `llvm-strip -s` in a
 post-build step and embed the Dragon Nest launcher icon (`resources/app.rc`, `resources/app.ico`). No extra
-configure flags are needed.
+configure flags are needed. CodeView debug info is enabled by default (`DNTOOLS_BUILD_PDB=ON`) and produces
+`dntools.pdb` / `dntools-cli.pdb` next to the executables for debuggers and Tracy sampling (disable with
+`-DDNTOOLS_BUILD_PDB=OFF`).
 
 The build produces two executables from the same source list:
 
@@ -117,6 +132,7 @@ Viewers open automatically from the Files panel by extension:
 | `.dds` | DDS image viewer |
 | `.msh`, `.skn` | 3D mesh and animation viewer (`.skn` uses its sibling `.msh`) |
 | `.act` | Playable ACT viewer (3D viewport + action list), or text dump when not playable |
+| `.ui` | UI layout viewer (Preview/Structure tabs) |
 | `.ani`, `.eff`, `.ptc`, `.skn` (no sibling `.msh`) | Text summary |
 | `.xml`, `.lua`, `.txt`, `.ini`, `.dmv` and similar | Text viewer |
 | `.dat` shader packs | SHD0/SHD1 shader summary and extracted entry list |

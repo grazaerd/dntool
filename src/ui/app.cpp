@@ -23,6 +23,7 @@
 #include "ui/platform_win32.hpp"
 #include "ui/precise_sleep.hpp"
 #include "ui/theme.hpp"
+#include "ui/tracy_profiler.hpp"
 #include "viewers/act.hpp"
 #include "viewers/ani.hpp"
 #include "viewers/effect.hpp"
@@ -305,6 +306,7 @@ DntApp::~DntApp() {
     if (m_audioSched) m_audioSched->shutdown();
     m_audio.shutdown();
     releaseImageTexture();
+    releaseUiTextures();
 }
 
 void DntApp::init(ImWindow::ImwWindowManagerDX11* mgr) {
@@ -357,10 +359,15 @@ void DntApp::closeAll() {
     m_lastFilter.clear();
     m_filterResults.clear();
     m_filterTruncated = false;
+    m_filterTree.reset();
+    m_filterRows.clear();
+    m_filterCollapsed.clear();
+    m_filterRowsDirty = true;
     dntui::app_log().info("Closed all PAKs");
 }
 
 void DntApp::loadPaks(const std::vector<std::string>& paths) {
+    DNTOOLS_TRACY_ZONE_N("App.loadPaks");
     if (jobRunning()) {
         dntui::app_log().warn("Cannot change loaded PAKs while a pack/repack job is running");
         return;
@@ -387,6 +394,10 @@ void DntApp::loadPaks(const std::vector<std::string>& paths) {
     m_lastFilter.clear();
     m_filterResults.clear();
     m_filterTruncated = false;
+    m_filterTree.reset();
+    m_filterRows.clear();
+    m_filterCollapsed.clear();
+    m_filterRowsDirty = true;
     if (loaded <= 0) {
         dntui::app_log().error("Failed to open PAK(s): %s", err.c_str());
     } else {
@@ -414,6 +425,10 @@ void DntApp::clearViewer() {
     releaseImageTexture();
     m_image = dnt::viewers::DdsImage{};
     m_imageInfo.clear();
+    m_uiDoc.reset();
+    m_uiDir.clear();
+    m_uiSummary.clear();
+    releaseUiTextures();
     m_viewerError.clear();
     m_binaryView = false;
     std::vector<std::uint8_t>().swap(m_binaryBytes);
@@ -457,6 +472,7 @@ void DntApp::clearViewer() {
 }
 
 void DntApp::selectFile(const EntryRef& ref, const std::string& fullPath) {
+    DNTOOLS_TRACY_ZONE_N("App.selectFile");
     clearViewer();
     m_currentRef = ref;
     m_currentPath = fullPath;
@@ -703,6 +719,15 @@ void DntApp::selectFile(const EntryRef& ref, const std::string& fullPath) {
             text += buildHexPreview(fullPath, bytes.data(), bytes.size());
             m_textView.set_text(std::move(text));
             m_kind = ViewerKind::Default;
+        }
+    } else if (ext == "ui") {
+        // Eternity Engine UI File 0.3 (dialog layout: dialog info + templates + controls).
+        if (openUi(bytes, fullPath)) {
+            m_kind = ViewerKind::Ui;
+        } else {
+            m_textView.set_text("UI parse error (" + m_currentName + "): " + m_viewerError);
+            m_kind = ViewerKind::Text;
+            dntui::app_log().error("UI parse error: %s: %s", m_currentName.c_str(), m_viewerError.c_str());
         }
     } else if (isTextLikeExtension(ext)) {
         m_textView.set_bytes_auto(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
@@ -1090,6 +1115,480 @@ void DntApp::drawImageView() {
 }
 
 // ---------------------------------------------------------------------------
+// UI layout viewer (.ui Eternity Engine UI File 0.3)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+ImU32 uiArgbToImU32(std::uint32_t argb, float alphaMul = 1.0f) {
+    const unsigned a = (argb >> 24) & 0xFFu;
+    const unsigned r = (argb >> 16) & 0xFFu;
+    const unsigned g = (argb >> 8) & 0xFFu;
+    const unsigned b = argb & 0xFFu;
+    float af = static_cast<float>(a) * alphaMul;
+    if (af < 0.0f) af = 0.0f;
+    if (af > 255.0f) af = 255.0f;
+    return IM_COL32(static_cast<int>(r), static_cast<int>(g), static_cast<int>(b), static_cast<int>(af + 0.5f));
+}
+
+std::string uiTrimStr(const std::string& s) {
+    std::size_t a = 0, b = s.size();
+    while (a < b && (s[a] == '\0' || s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == '\0' || s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    std::string out = s.substr(a, b - a);
+    for (char& c : out) {
+        if (c == '/') c = '\\';
+    }
+    return out;
+}
+
+} // namespace
+
+void DntApp::releaseUiTextures() {
+    for (auto& kv : m_uiTextures) {
+        if (kv.second.srv) kv.second.srv->Release();
+        if (kv.second.tex) kv.second.tex->Release();
+    }
+    m_uiTextures.clear();
+}
+
+const DntApp::UiTextureEntry* DntApp::getUiTexture(const std::string& rawName) {
+    const std::string name = uiTrimStr(rawName);
+    if (name.empty()) return nullptr;
+    const std::string key = lowerAscii(name);
+    auto it = m_uiTextures.find(key);
+    if (it != m_uiTextures.end()) return it->second.failed ? nullptr : &it->second;
+
+    UiTextureEntry entry;
+    EntryRef ref = m_workspace.findAsset(name, m_uiDir);
+    if (ref.pak < 0 && !m_uiDir.empty()) ref = m_workspace.findAsset(name, "");
+    if (ref.pak < 0) {
+        entry.failed = true;
+        auto ins = m_uiTextures.emplace(key, entry);
+        return nullptr;
+    }
+    std::vector<std::uint8_t> bytes;
+    std::string err;
+    if (!m_workspace.read(ref, bytes, &err) ||
+        !m_device || !m_context) {
+        entry.failed = true;
+        m_uiTextures.emplace(key, entry);
+        return nullptr;
+    }
+    dnt::viewers::DdsDecodeOptions opt;
+    opt.mip_mode = dnt::viewers::DdsMipMode::FirstOnly;
+    opt.compute_average = false;
+    dnt::viewers::DdsDecodeResult res = dnt::viewers::decode_dds(std::span<const std::uint8_t>(bytes.data(), bytes.size()), opt);
+    if (!res.ok() || !res.image || res.image->mips.empty()) {
+        entry.failed = true;
+        m_uiTextures.emplace(key, entry);
+        return nullptr;
+    }
+    const dnt::viewers::DdsImage& img = *res.image;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = img.width;
+    desc.Height = img.height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{};
+    sd.pSysMem = img.rgba().data();
+    sd.SysMemPitch = img.width * 4;
+    if (SUCCEEDED(m_device->CreateTexture2D(&desc, &sd, &entry.tex))) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = desc.Format;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MipLevels = 1;
+        if (SUCCEEDED(m_device->CreateShaderResourceView(entry.tex, &srvd, &entry.srv))) {
+            entry.width = img.width;
+            entry.height = img.height;
+        } else {
+            entry.srv = nullptr;
+        }
+    } else {
+        entry.tex = nullptr;
+    }
+    if (!entry.srv) {
+        if (entry.tex) {
+            entry.tex->Release();
+            entry.tex = nullptr;
+        }
+        entry.failed = true;
+        m_uiTextures.emplace(key, entry);
+        return nullptr;
+    }
+    auto ins = m_uiTextures.emplace(key, entry);
+    return &ins.first->second;
+}
+
+bool DntApp::openUi(std::vector<std::uint8_t>& bytes, const std::string& fullPath) {
+    dnt::viewers::UiParseResult res =
+        dnt::viewers::parse_ui(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
+    if (!res.ok()) {
+        m_viewerError = res.error;
+        return false;
+    }
+    m_uiDoc = std::move(*res.document);
+    ensureUistring();
+    const std::size_t slash = fullPath.rfind('\\');
+    m_uiDir = slash == std::string::npos ? std::string() : fullPath.substr(0, slash + 1);
+    m_uiPreview = true;
+    m_uiShowHidden = false;
+    m_uiOutlines = false;
+    releaseUiTextures();
+    m_textView.set_text(dnt::viewers::build_ui_text(*m_uiDoc, m_currentName, &m_uistring));
+    const dnt::viewers::UiDocument& doc = *m_uiDoc;
+    char buf[320];
+    std::snprintf(buf, sizeof(buf), "%zu templates | %zu controls | dialog %.1f x %.1f px | %s / %s",
+                  doc.templates.size(), doc.controls.size(),
+                  static_cast<double>(doc.dialog.coord.width * dnt::viewers::UI_DESIGN_WIDTH),
+                  static_cast<double>(doc.dialog.coord.height * dnt::viewers::UI_DESIGN_HEIGHT),
+                  dnt::viewers::to_string(doc.dialog.align_hori), dnt::viewers::to_string(doc.dialog.align_vert));
+    m_uiSummary = buf;
+    m_viewerError.clear();
+    return true;
+}
+
+void DntApp::drawUiViewer() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawUiViewer");
+    if (!m_uiDoc) return;
+    const dnt::viewers::UiDocument& doc = *m_uiDoc;
+
+    dntui::push_ui_font();
+    if (ImGui::RadioButton("Preview", m_uiPreview)) m_uiPreview = true;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Structure", !m_uiPreview)) m_uiPreview = false;
+    ImGui::SameLine();
+    ImGui::TextDisabled("|  %s", m_uiSummary.c_str());
+    if (m_uiPreview) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Hidden", &m_uiShowHidden);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show controls with initState=1 (hidden when the dialog opens)");
+        ImGui::SameLine();
+        ImGui::Checkbox("Outlines", &m_uiOutlines);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Draw control bounding boxes");
+    }
+    dntui::pop_font();
+    ImGui::Separator();
+
+    if (!m_uiPreview) {
+        m_textView.draw("##ui_structure", ImGui::GetContentRegionAvail());
+        return;
+    }
+
+    // Design-space bounding box (dialog-relative pixels; 1024x768 design canvas).
+    constexpr float W = dnt::viewers::UI_DESIGN_WIDTH;
+    constexpr float H = dnt::viewers::UI_DESIGN_HEIGHT;
+    float minx = 0.0f, miny = 0.0f, maxx = 0.0f, maxy = 0.0f;
+    bool hasBounds = false;
+    auto includeRect = [&](float x, float y, float w, float h) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h)) return;
+        if (w < 0.0f) { x += w; w = -w; }
+        if (h < 0.0f) { y += h; h = -h; }
+        const float x1 = x + w, y1 = y + h;
+        if (!hasBounds) {
+            minx = x; miny = y; maxx = x1; maxy = y1;
+            hasBounds = true;
+        } else {
+            minx = std::min(minx, x);
+            miny = std::min(miny, y);
+            maxx = std::max(maxx, x1);
+            maxy = std::max(maxy, y1);
+        }
+    };
+    const float dlgW = doc.dialog.coord.width * W;
+    const float dlgH = doc.dialog.coord.height * H;
+    if (dlgW > 0.0f && dlgH > 0.0f) includeRect(0.0f, 0.0f, dlgW, dlgH);
+    for (const auto& c : doc.controls) {
+        includeRect(c.coord.x * W, c.coord.y * H, c.coord.width * W, c.coord.height * H);
+    }
+    if (!hasBounds) includeRect(0.0f, 0.0f, 100.0f, 100.0f);
+    const float boundW = std::max(1.0f, maxx - minx);
+    const float boundH = std::max(1.0f, maxy - miny);
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (avail.x < 32.0f || avail.y < 32.0f) return;
+    ImGui::BeginChild("##ui_preview", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    const ImVec2 canvasOrigin = ImGui::GetCursorScreenPos();
+    const ImVec2 canvasSize = ImGui::GetContentRegionAvail();
+    if (canvasSize.x < 32.0f || canvasSize.y < 32.0f) {
+        ImGui::EndChild();
+        return;
+    }
+    ImGui::InvisibleButton("##ui_canvas_hit", canvasSize);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(canvasOrigin, ImVec2(canvasOrigin.x + canvasSize.x, canvasOrigin.y + canvasSize.y), true);
+    dl->AddRectFilled(canvasOrigin, ImVec2(canvasOrigin.x + canvasSize.x, canvasOrigin.y + canvasSize.y),
+                      IM_COL32(24, 24, 28, 255));
+
+    const float pad = 12.0f;
+    float scale = std::min((canvasSize.x - 2.0f * pad) / boundW, (canvasSize.y - 2.0f * pad) / boundH);
+    scale = std::clamp(scale, 0.02f, 6.0f);
+    const float offX = canvasOrigin.x + (canvasSize.x - boundW * scale) * 0.5f;
+    const float offY = canvasOrigin.y + (canvasSize.y - boundH * scale) * 0.5f;
+    auto sx = [&](float x) { return offX + (x - minx) * scale; };
+    auto sy = [&](float y) { return offY + (y - miny) * scale; };
+    auto pt = [&](float x, float y) { return ImVec2(sx(x), sy(y)); };
+
+    auto drawImage = [&](const UiTextureEntry* tex, float x0, float y0, float x1, float y1, float u0, float v0, float u1,
+                         float v1, ImU32 col) {
+        if (!tex || !tex->srv) return;
+        if (x1 <= x0 || y1 <= y0 || u1 <= u0 || v1 <= v0) return;
+        dl->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(tex->srv)), pt(x0, y0), pt(x1, y1),
+                     ImVec2(u0, v0), ImVec2(u1, v1), col);
+    };
+
+    auto stateColor = [](const dnt::viewers::UiColorEx& c, int state, float alphaMul) -> ImU32 {
+        if (state < 0 || state >= dnt::viewers::UI_STATE_COUNT) state = 0;
+        std::uint32_t col = c.states[static_cast<std::size_t>(state)];
+        if ((col >> 24) == 0 && c.current != 0) col = c.current;
+        return uiArgbToImU32(col, alphaMul);
+    };
+
+    // --- Dialog background (texture with optional 9-slice frame, or flat colour) ------------------
+    {
+        const dnt::viewers::UiDialogInfo& di = doc.dialog;
+        const UiTextureEntry* dtex = getUiTexture(di.dlg_texture_name);
+        const ImU32 tint = uiArgbToImU32(di.color);
+        const bool hasFrame = di.frame_left > 0 || di.frame_right > 0 || di.frame_top > 0 || di.frame_bottom > 0;
+        if (dtex && dtex->srv && dlgW > 0.0f && dlgH > 0.0f) {
+            if (hasFrame && dtex->width > 0 && dtex->height > 0) {
+                const float tw = static_cast<float>(dtex->width), th = static_cast<float>(dtex->height);
+                const float fl = static_cast<float>(di.frame_left) / tw;
+                const float ft = static_cast<float>(di.frame_top) / th;
+                const float fr = static_cast<float>(di.frame_right) / tw;
+                const float fb = static_cast<float>(di.frame_bottom) / th;
+                const float mw = 1.0f - fl - fr;
+                const float mh = 1.0f - ft - fb;
+                if (mw > 0.0f && mh > 0.0f) {
+                    const float ux[3] = {0.0f, fl, fl + mw};
+                    const float uw[3] = {fl, mw, fr};
+                    const float vy[3] = {0.0f, ft, ft + mh};
+                    const float vh[3] = {ft, mh, fb};
+                    const float dl_ = static_cast<float>(di.frame_left);
+                    const float dt_ = static_cast<float>(di.frame_top);
+                    const float dr_ = static_cast<float>(di.frame_right);
+                    const float db_ = static_cast<float>(di.frame_bottom);
+                    const float dx[3] = {0.0f, dl_, dlgW - dr_};
+                    const float dw[3] = {dl_, dlgW - dl_ - dr_, dr_};
+                    const float dy[3] = {0.0f, dt_, dlgH - db_};
+                    const float dh[3] = {dt_, dlgH - dt_ - db_, db_};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            if (uw[c] <= 0.0f || vh[r] <= 0.0f || dw[c] <= 0.0f || dh[r] <= 0.0f) continue;
+                            drawImage(dtex, dx[c], dy[r], dx[c] + dw[c], dy[r] + dh[r], ux[c], vy[r], ux[c] + uw[c],
+                                      vy[r] + vh[r], tint);
+                        }
+                    }
+                } else {
+                    drawImage(dtex, 0.0f, 0.0f, dlgW, dlgH, 0.0f, 0.0f, 1.0f, 1.0f, tint);
+                }
+            } else {
+                drawImage(dtex, 0.0f, 0.0f, dlgW, dlgH, 0.0f, 0.0f, 1.0f, 1.0f, tint);
+            }
+        } else if (dlgW > 0.0f && dlgH > 0.0f && ((di.color >> 24) != 0)) {
+            dl->AddRectFilled(pt(0.0f, 0.0f), pt(dlgW, dlgH), tint);
+        }
+    }
+
+    // --- Controls ------------------------------------------------------------------------------
+    for (const auto& ctl : doc.controls) {
+        const bool hidden = ctl.init_state == 1;
+        if (hidden && !m_uiShowHidden) continue;
+        const int state = ctl.init_state == 2 ? 1 : 0; // 2 = disabled
+        const float alphaMul = hidden ? 0.30f : 1.0f;
+
+        const dnt::viewers::UiTemplate* tpl = dnt::viewers::ui_template_for(doc, ctl);
+        const dnt::viewers::UiElement* elem =
+            (tpl && !tpl->elements.empty()) ? &tpl->elements[0] : nullptr;
+
+        float rx = ctl.coord.x * W;
+        float ry = ctl.coord.y * H;
+        float rw = ctl.coord.width * W;
+        float rh = ctl.coord.height * H;
+
+        if (m_uiOutlines || (hidden && m_uiShowHidden)) {
+            const ImU32 oc = hidden ? IM_COL32(255, 200, 80, 120) : IM_COL32(100, 170, 255, 120);
+            dl->AddRect(pt(rx, ry), pt(rx + rw, ry + rh), oc, 0.0f, 0, std::max(1.0f, scale));
+        }
+
+        // CheckBox / RadioButton split the control rect into a button/icon rect and a text rect.
+        dnt::viewers::UiCoord spriteCoord = ctl.coord;
+        dnt::viewers::UiCoord textCoord = ctl.coord;
+        dnt::viewers::UiCoord iconCoord{};
+        bool hasIcon = false;
+        if (ctl.type == dnt::viewers::UiControlType::CheckBox ||
+            (ctl.type == dnt::viewers::UiControlType::RadioButton && ctl.prop.icon_index <= 0)) {
+            const int al = ctl.prop.align;
+            const float btnW = ctl.coord.height * 0.75f;
+            if (al == 0) {
+                spriteCoord.width = btnW;
+                textCoord.x = ctl.coord.x + btnW + ctl.prop.space;
+                textCoord.width = ctl.coord.width - (btnW + ctl.prop.space);
+            } else if (al == 1) {
+                textCoord = ctl.coord;
+            } else if (al == 2) {
+                spriteCoord.x = ctl.coord.x + ctl.coord.width - btnW;
+                spriteCoord.width = btnW;
+                textCoord.x = ctl.coord.x;
+                textCoord.width = ctl.coord.width - (btnW + ctl.prop.space);
+            }
+        } else if (ctl.type == dnt::viewers::UiControlType::RadioButton && ctl.prop.icon_index > 0 && tpl &&
+                   ctl.prop.icon_index < static_cast<std::int32_t>(tpl->elements.size())) {
+            const dnt::viewers::UiElement& ie = tpl->elements[static_cast<std::size_t>(ctl.prop.icon_index)];
+            iconCoord.x = ctl.coord.x + (ctl.coord.width - ie.texture_width) * 0.5f;
+            iconCoord.y = ctl.coord.y + ctl.coord.height - ie.texture_height - 0.008f;
+            iconCoord.width = ie.texture_width;
+            iconCoord.height = ie.texture_height;
+            hasIcon = true;
+            textCoord.x = iconCoord.x + iconCoord.width;
+            textCoord.y = iconCoord.y;
+            textCoord.width = ctl.coord.width - iconCoord.width - 0.01f;
+            textCoord.height = ctl.coord.height;
+        }
+
+        auto elementSprite = [&](const dnt::viewers::UiElement& e, const dnt::viewers::UiCoord& c) {
+            const bool useTplTex = tpl && tpl->exist_template_texture &&
+                                   (e.template_uv.width != 0.0f || e.template_uv.height != 0.0f);
+            const dnt::viewers::UiCoord& uv = useTplTex ? e.template_uv : e.uv;
+            if (uv.width == 0.0f || uv.height == 0.0f) return;
+            const UiTextureEntry* tex = nullptr;
+            if (useTplTex) {
+                tex = getUiTexture("UIT_" + tpl->name + ".dds");
+            } else {
+                tex = getUiTexture(doc.dialog.ui_texture_name);
+            }
+            if (!tex || !tex->srv) return;
+            const ImU32 tint = stateColor(e.texture_color, state, alphaMul);
+            if ((tint >> 24) == 0) return;
+
+            const float x0 = c.x * W, y0 = c.y * H, cw = c.width * W, ch = c.height * H;
+            const bool isStaticFrame = ctl.type == dnt::viewers::UiControlType::Static &&
+                                       (ctl.prop.frame_left > 0 || ctl.prop.frame_top > 0 ||
+                                        ctl.prop.frame_right > 0 || ctl.prop.frame_bottom > 0);
+            const bool varWidth = (ctl.type == dnt::viewers::UiControlType::Button && ctl.prop.variable_width) ||
+                                  (ctl.type == dnt::viewers::UiControlType::RadioButton &&
+                                   ctl.prop.variable_width_length > 0.0f);
+
+            if (isStaticFrame && tex->width > 0 && tex->height > 0) {
+                const float tw = static_cast<float>(tex->width), th = static_cast<float>(tex->height);
+                const float fl = static_cast<float>(ctl.prop.frame_left) / tw;
+                const float ft = static_cast<float>(ctl.prop.frame_top) / th;
+                const float fr = static_cast<float>(ctl.prop.frame_right) / tw;
+                const float fb = static_cast<float>(ctl.prop.frame_bottom) / th;
+                float mw = 0.0f, mh = 0.0f;
+                if (e.texture_width > 0.0f && e.texture_height > 0.0f) {
+                    mw = ((e.texture_width * W) / tw) - (fl + fr);
+                    mh = ((e.texture_height * H) / th) - (ft + fb);
+                } else {
+                    mw = (c.width / tw) - (fl + fr);
+                    mh = (c.height / th) - (ft + fb);
+                }
+                if (mw > 0.0f && mh > 0.0f) {
+                    const float ux[3] = {uv.x, uv.x + fl, uv.x + fl + mw};
+                    const float uw[3] = {fl, mw, fr};
+                    const float vy[3] = {uv.y, uv.y + ft, uv.y + ft + mh};
+                    const float vh[3] = {ft, mh, fb};
+                    const float dx[3] = {x0, x0 + static_cast<float>(ctl.prop.frame_left),
+                                         x0 + cw - static_cast<float>(ctl.prop.frame_right)};
+                    const float dw[3] = {static_cast<float>(ctl.prop.frame_left),
+                                         cw - static_cast<float>(ctl.prop.frame_left + ctl.prop.frame_right),
+                                         static_cast<float>(ctl.prop.frame_right)};
+                    const float dy[3] = {y0, y0 + static_cast<float>(ctl.prop.frame_top),
+                                         y0 + ch - static_cast<float>(ctl.prop.frame_bottom)};
+                    const float dh[3] = {static_cast<float>(ctl.prop.frame_top),
+                                         ch - static_cast<float>(ctl.prop.frame_top + ctl.prop.frame_bottom),
+                                         static_cast<float>(ctl.prop.frame_bottom)};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int col = 0; col < 3; ++col) {
+                            if (uw[col] <= 0.0f || vh[r] <= 0.0f || dw[col] <= 0.0f || dh[r] <= 0.0f) continue;
+                            drawImage(tex, dx[col], dy[r], dx[col] + dw[col], dy[r] + dh[r], ux[col], vy[r],
+                                      ux[col] + uw[col], vy[r] + vh[r], tint);
+                        }
+                    }
+                    return;
+                }
+            }
+            if (varWidth && tex->width > 0 && c.width > 0.0f) {
+                const float len = ctl.prop.variable_width_length;
+                const float mid = c.width - 2.0f * len;
+                if (len > 0.0f && mid >= 0.0f) {
+                    const float baseU = len * W / static_cast<float>(tex->width);
+                    if (uv.width > 2.0f * baseU) {
+                        drawImage(tex, x0, y0, x0 + len * W, y0 + ch, uv.x, uv.y, uv.x + baseU, uv.y + uv.height, tint);
+                        drawImage(tex, x0 + len * W, y0, x0 + (len + mid) * W, y0 + ch, uv.x + baseU, uv.y,
+                                  uv.x + uv.width - baseU, uv.y + uv.height, tint);
+                        drawImage(tex, x0 + (len + mid) * W, y0, x0 + cw, y0 + ch, uv.x + uv.width - baseU, uv.y,
+                                  uv.x + uv.width, uv.y + uv.height, tint);
+                        return;
+                    }
+                }
+            }
+            drawImage(tex, x0, y0, x0 + cw, y0 + ch, uv.x, uv.y, uv.x + uv.width, uv.y + uv.height, tint);
+        };
+
+        if (elem) {
+            if (ctl.type == dnt::viewers::UiControlType::TextureControl && !ctl.prop.texture_file.empty()) {
+                const UiTextureEntry* pt = getUiTexture(ctl.prop.texture_file);
+                if (pt && pt->srv) {
+                    const ImU32 tint = stateColor(elem->texture_color, state, alphaMul);
+                    drawImage(pt, spriteCoord.x * W, spriteCoord.y * H, (spriteCoord.x + spriteCoord.width) * W,
+                              (spriteCoord.y + spriteCoord.height) * H, 0.0f, 0.0f, 1.0f, 1.0f, tint);
+                }
+            }
+            elementSprite(*elem, spriteCoord);
+        }
+        if (hasIcon && tpl && ctl.prop.icon_index < static_cast<std::int32_t>(tpl->elements.size())) {
+            elementSprite(tpl->elements[static_cast<std::size_t>(ctl.prop.icon_index)], iconCoord);
+        }
+
+        // --- Text (uistring.xml category 1 message ids) ------------------------------------------
+        const std::string text = dnt::viewers::ui_resolve_text(ctl, &m_uistring);
+        if (!text.empty() && elem) {
+            std::uint32_t colorArgb = elem->font_color.states[static_cast<std::size_t>(state)];
+            std::uint32_t shadowArgb = elem->shadow_font_color.states[static_cast<std::size_t>(state)];
+            std::uint32_t fmt = elem->font_format;
+            bool shadow = elem->shadow_font;
+            dnt::viewers::UiCoord tc = textCoord;
+            if (ctl.type == dnt::viewers::UiControlType::Static ||
+                ctl.type == dnt::viewers::UiControlType::TextureControl) {
+                colorArgb = ctl.prop.font_color;
+                fmt = ctl.prop.font_format;
+                shadow = ctl.prop.shadow_font;
+                if (ctl.type == dnt::viewers::UiControlType::Static) shadowArgb = ctl.prop.shadow_font_color;
+                tc = ctl.coord;
+            }
+            tc.x += elem->font_hori_offset;
+            tc.y += elem->font_vert_offset;
+            const float fx0 = sx(tc.x * W), fy0 = sy(tc.y * H);
+            const float fw = tc.width * W * scale, fh = tc.height * H * scale;
+            const float fontPx = std::clamp((elem->font_height > 0 ? static_cast<float>(elem->font_height) : 13.0f) * scale,
+                                            6.0f, 96.0f);
+            const float wrapW = std::max(1.0f, fw);
+            ImFont* font = ImGui::GetFont();
+            const ImVec2 ts = font->CalcTextSizeA(fontPx, 1e9f, wrapW, text.c_str());
+            float tx = fx0;
+            if (fmt & 0x0001u) tx = fx0 + (fw - ts.x) * 0.5f;       // DT_CENTER
+            else if (fmt & 0x0002u) tx = fx0 + fw - ts.x;           // DT_RIGHT
+            float ty = fy0;
+            if (fmt & 0x0004u) ty = fy0 + (fh - ts.y) * 0.5f;       // DT_VCENTER
+            else if (fmt & 0x0008u) ty = fy0 + fh - ts.y;           // DT_BOTTOM
+            if (shadow) {
+                dl->AddText(font, fontPx, ImVec2(tx + std::max(1.0f, scale), ty + std::max(1.0f, scale)),
+                            uiArgbToImU32(shadowArgb, alphaMul), text.c_str(), nullptr, wrapW);
+            }
+            dl->AddText(font, fontPx, ImVec2(tx, ty), uiArgbToImU32(colorArgb, alphaMul), text.c_str(), nullptr, wrapW);
+        }
+    }
+
+    dl->PopClipRect();
+    ImGui::EndChild();
+}
+
+// ---------------------------------------------------------------------------
 // 3D mesh viewer (MSH + sibling SKN / ANI)
 // ---------------------------------------------------------------------------
 
@@ -1386,6 +1885,7 @@ void DntApp::reloadMeshScene() {
 }
 
 void DntApp::drawMeshViewer() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawMeshViewer");
     if (!m_meshRendererInit) {
         ImGui::TextUnformatted("DX11 mesh renderer unavailable");
         return;
@@ -1529,6 +2029,7 @@ void DntApp::draw3DControlsRow() {
 // Shared 3D viewport: advances the playhead (60 fps, loops at `fc`), updates the ACT FX clock
 // and audio position, renders the scene and handles Unity Scene-view camera controls.
 void DntApp::draw3DCanvas(int fc) {
+    DNTOOLS_TRACY_ZONE_N("UI.draw3DCanvas");
     const auto perfT0 = std::chrono::steady_clock::now();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const int w = std::max(64, static_cast<int>(avail.x));
@@ -2277,6 +2778,7 @@ int DntApp::playbackFrameCount() const {
 }
 
 void DntApp::drawActViewer() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawActViewer");
     if (!m_meshRendererInit) {
         ImGui::TextUnformatted("DX11 mesh renderer unavailable");
         return;
@@ -2658,6 +3160,7 @@ void DntApp::startExtractJob(std::vector<std::pair<std::string, EntryRef>> items
 // ---------------------------------------------------------------------------
 
 void DntApp::drawFilesPanel() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawFilesPanel");
     // NOTE: no action-button row here: Open/Folder/Pack/Repack/Close live in the main toolbar
     // and File menu; duplicating them inside the Files panel was redundant.
     if (m_pendingStartup) {
@@ -2724,12 +3227,37 @@ void DntApp::drawFilesPanel() {
             if (ImGui::MenuItem("Extract all files...")) extractFolderDialog("", "all files");
             ImGui::EndPopup();
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Extensions...")) ImGui::OpenPopup("##ext_stats");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show total file count for each extension (click one to filter)");
+        if (ImGui::BeginPopup("##ext_stats")) {
+            const auto& counts = m_workspace.extensionCounts();
+            ImGui::TextDisabled("%zu files in %zu types", m_workspace.fileCount(), counts.size());
+            ImGui::Separator();
+            ImGui::BeginChild("##ext_list", ImVec2(260.0f, 360.0f), false);
+            for (const auto& kv : counts) {
+                const std::string& key = kv.first;
+                char line[320];
+                std::snprintf(line, sizeof(line), "%s  (%zu)", key.c_str(), kv.second);
+                ImGui::PushID(key.c_str());
+                if (ImGui::Selectable(line)) {
+                    const std::string pat = (!key.empty() && key[0] == '.') ? ("*" + key) : key;
+                    std::snprintf(m_filterBuf, sizeof(m_filterBuf), "%s", pat.c_str());
+                    ImGui::CloseCurrentPopup();
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Filter by %s", key.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
     } else {
         ImGui::TextDisabled("No PAK loaded. Use Open PAK / Open Folder (or Open Folder of PAKs).");
     }
 
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##file_filter", "Filter files (all columns...)", m_filterBuf, sizeof(m_filterBuf));
+    ImGui::InputTextWithHint("##file_filter", "Filter: *.skn  *.dds;*.msh  name?  (; = OR)", m_filterBuf,
+                             sizeof(m_filterBuf));
     dntui::pop_font();
 
     if (m_workspace.empty()) return;
@@ -2744,24 +3272,50 @@ void DntApp::drawFilesPanel() {
         }
         char note[128];
         std::snprintf(note, sizeof(note), "%zu match%s%s", m_filterResults.size(), m_filterResults.size() == 1 ? "" : "es",
-                      m_filterTruncated ? " (first 5000 shown)" : "");
+                      m_filterTruncated ? " (first 50000 shown)" : "");
         ImGui::TextDisabled("%s", note);
-        ImGui::BeginChild("##filter_list", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
+        if (m_filterRowsDirty) flattenFilterTree();
+        ImGui::BeginChild("##filter_tree", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
         ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(m_filterResults.size()));
+        clipper.Begin(static_cast<int>(m_filterRows.size()));
+        const float baseX = ImGui::GetCursorPosX();
         while (clipper.Step()) {
             for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-                const auto& item = m_filterResults[static_cast<std::size_t>(i)];
-                const bool selected = item.second.pak == m_currentRef.pak && item.second.entry == m_currentRef.entry && !m_currentPath.empty();
-                ImGui::PushID(i);
-                if (ImGui::Selectable(item.first.c_str(), selected)) {
-                    selectFile(item.second, item.first);
+                const FilterRow& row = m_filterRows[static_cast<std::size_t>(i)];
+                ImGui::SetCursorPosX(baseX + static_cast<float>(row.depth) * 14.0f);
+                if (row.file) {
+                    const FileNode& f = *row.file;
+                    const std::string fullPath = row.dir->path + f.name;
+                    const bool selected = f.ref.pak == m_currentRef.pak && f.ref.entry == m_currentRef.entry && fullPath == m_currentPath;
+                    ImGui::PushID(fullPath.c_str());
+                    if (ImGui::Selectable(f.name.c_str(), selected, ImGuiSelectableFlags_SpanAvailWidth)) {
+                        selectFile(f.ref, fullPath);
+                    }
+                    if (ImGui::BeginPopupContextItem("##filter_file_ctx")) {
+                        if (ImGui::MenuItem("Extract file...")) extractFileDialog(fullPath, f.ref);
+                        ImGui::EndPopup();
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s\n%llu bytes", fullPath.c_str(), static_cast<unsigned long long>(f.size));
+                    }
+                    ImGui::PopID();
+                } else {
+                    const FilterNode& d = *row.dir;
+                    const bool collapsed = m_filterCollapsed.count(d.path) != 0;
+                    const std::string label = (collapsed ? "> " : "v ") + d.name;
+                    ImGui::PushID(d.path.c_str());
+                    if (ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_SpanAvailWidth)) {
+                        if (collapsed) m_filterCollapsed.erase(d.path);
+                        else m_filterCollapsed.insert(d.path);
+                        m_filterRowsDirty = true;
+                    }
+                    if (ImGui::BeginPopupContextItem("##filter_dir_ctx")) {
+                        if (ImGui::MenuItem("Extract folder...")) extractFolderDialog(d.path, d.name);
+                        ImGui::EndPopup();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", d.path.c_str());
+                    ImGui::PopID();
                 }
-                if (ImGui::BeginPopupContextItem("##filter_ctx")) {
-                    if (ImGui::MenuItem("Extract file...")) extractFileDialog(item.first, item.second);
-                    ImGui::EndPopup();
-                }
-                ImGui::PopID();
             }
         }
         ImGui::EndChild();
@@ -2830,9 +3384,84 @@ void DntApp::updateFilterResults() {
     const std::string q = trimCopy(m_lastFilter);
     m_filterResults.clear();
     m_filterTruncated = false;
+    m_filterTree.reset();
+    m_filterRows.clear();
+    m_filterCollapsed.clear();
+    m_filterRowsDirty = true;
     if (q.empty()) return;
-    m_filterResults = m_workspace.search(q, 5000);
-    if (m_filterResults.size() >= 5000) m_filterTruncated = true;
+    constexpr std::size_t kFilterLimit = 50000;
+    m_filterResults = m_workspace.search(q, kFilterLimit);
+    if (m_filterResults.size() >= kFilterLimit) m_filterTruncated = true;
+    buildFilterTree();
+    flattenFilterTree();
+}
+
+void DntApp::buildFilterTree() {
+    m_filterTree = std::make_unique<FilterNode>();
+    for (const auto& item : m_filterResults) {
+        const std::string& path = item.first;
+        FilterNode* node = m_filterTree.get();
+        std::size_t pos = 0;
+        while (pos < path.size()) {
+            const std::size_t sep = path.find('\\', pos);
+            if (sep == std::string::npos) {
+                FileNode fn;
+                fn.name = path.substr(pos);
+                fn.ref = item.second;
+                const pak::Entry* e = m_workspace.entry(item.second);
+                fn.size = e ? e->decompressedSize : 0;
+                node->files.push_back(std::move(fn));
+                break;
+            }
+            const std::string dirName = path.substr(pos, sep - pos);
+            FilterNode* child = nullptr;
+            for (auto& c : node->dirs) {
+                if (c->name == dirName) {
+                    child = c.get();
+                    break;
+                }
+            }
+            if (!child) {
+                auto nc = std::make_unique<FilterNode>();
+                nc->name = dirName;
+                nc->path = path.substr(0, sep + 1);
+                child = nc.get();
+                node->dirs.push_back(std::move(nc));
+            }
+            node = child;
+            pos = sep + 1;
+        }
+    }
+    // Sort dirs before files like the main tree (iterative stack keeps deep trees safe).
+    std::vector<FilterNode*> stack;
+    stack.push_back(m_filterTree.get());
+    while (!stack.empty()) {
+        FilterNode* n = stack.back();
+        stack.pop_back();
+        std::sort(n->dirs.begin(), n->dirs.end(),
+                  [](const std::unique_ptr<FilterNode>& a, const std::unique_ptr<FilterNode>& b) {
+                      return a->name < b->name;
+                  });
+        std::sort(n->files.begin(), n->files.end(),
+                  [](const FileNode& a, const FileNode& b) { return a.name < b.name; });
+        for (auto& c : n->dirs) stack.push_back(c.get());
+    }
+}
+
+void DntApp::flattenFilterTree() {
+    m_filterRows.clear();
+    if (m_filterTree) flattenFilterNode(*m_filterTree, 0);
+    m_filterRowsDirty = false;
+}
+
+void DntApp::flattenFilterNode(const FilterNode& dir, int depth) {
+    for (const auto& c : dir.dirs) {
+        m_filterRows.push_back(FilterRow{depth, c.get(), nullptr});
+        if (m_filterCollapsed.count(c->path) == 0) flattenFilterNode(*c, depth + 1);
+    }
+    for (const auto& f : dir.files) {
+        m_filterRows.push_back(FilterRow{depth, &dir, &f});
+    }
 }
 
 void DntApp::drawDntToolbar() {
@@ -2885,6 +3514,7 @@ void DntApp::drawDntToolbar() {
 }
 
 void DntApp::drawDntCanvas() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawDntCanvas");
     const float lineH = ImGui::GetTextLineHeightWithSpacing();
     const float detailsH = std::max(34.0f, lineH * 2.2f + 12.0f);
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -2921,6 +3551,7 @@ void DntApp::toggleBinaryView() {
 }
 
 void DntApp::drawViewerPanel() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawViewerPanel");
     pollJob();
     if (m_kind == ViewerKind::None) {
         dntui::push_ui_font();
@@ -2932,7 +3563,7 @@ void DntApp::drawViewerPanel() {
 
     // Rendered/decoded viewers can switch to a raw hex+ASCII inspection of the file.
     const bool canBinary = m_kind == ViewerKind::Dnt || m_kind == ViewerKind::Image || m_kind == ViewerKind::Mesh ||
-                           m_kind == ViewerKind::Act;
+                           m_kind == ViewerKind::Act || m_kind == ViewerKind::Ui;
     const char* binLabel = m_binaryView ? "Back to viewer" : "Binary";
     dntui::push_ui_font();
     ImGui::AlignTextToFramePadding();
@@ -2996,6 +3627,8 @@ void DntApp::drawViewerPanel() {
         drawMeshViewer();
     } else if (m_kind == ViewerKind::Act) {
         drawActViewer();
+    } else if (m_kind == ViewerKind::Ui) {
+        drawUiViewer();
     } else {
         m_textView.draw("##text_view", ImGui::GetContentRegionAvail());
     }
@@ -3152,6 +3785,7 @@ std::string DntApp::statusText() const {
         case ViewerKind::Image: view = "DDS image"; break;
         case ViewerKind::Mesh: view = "3D mesh"; break;
         case ViewerKind::Act: view = "ACT"; break;
+        case ViewerKind::Ui: view = "UI layout"; break;
         case ViewerKind::Default: view = "bytes"; break;
     }
     if (jobRunning()) {
@@ -3369,10 +4003,13 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
         return h;
     };
 
+    DNTOOLS_TRACY_SET_THREAD_NAME("Main Thread");
+    DNTOOLS_TRACY_MESSAGE("DNTool GUI started");
     while (true) {
         const auto frameStart = Clock::now();
         if (!mgr.Run(false)) break;
         if (!mgr.Run(true)) break;
+        DNTOOLS_TRACY_FRAME();
         // Deferred layout reset: handled between frames (no active paint/ImGui context switch)
         // so ImWindow can safely rebuild the containers and recreate the panels.
         if (app.takeResetLayoutRequest()) {

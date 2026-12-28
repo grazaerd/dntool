@@ -56,6 +56,9 @@ public:
     const std::vector<std::string>& pakNames() const { return m_pakNames; }
     const std::vector<std::string>& pakPaths() const { return m_pakPaths; }
     const DirNode* root() const { return m_root.get(); }
+    // Counts per extension over the effective files: key is lower-case ".ext"; extension-less
+    // files are keyed by their file name. Sorted by count descending, then key.
+    const std::vector<std::pair<std::string, std::size_t>>& extensionCounts() const { return m_extCounts; }
 
     const pak::Entry* entry(const EntryRef& ref) const;
     const std::string* pakName(const EntryRef& ref) const;
@@ -95,23 +98,27 @@ private:
         pak::PakFile file;
     };
     void rebuildIndex();
-    void buildTree(DirNode& dir, const std::vector<std::string>& paths, std::size_t& pos, const std::string& prefix);
+    void buildTree(DirNode& dir, std::size_t& pos, const std::string& prefix);
 
     std::vector<LoadedPak> m_paks;
     std::vector<std::string> m_pakNames;
     std::vector<std::string> m_pakPaths;
-    std::unordered_map<std::string, EntryRef> m_entries; // normalized full path -> ref (last wins)
-    std::vector<std::string> m_paths;                    // sorted unique paths
+    std::vector<std::string> m_paths;   // sorted unique paths (binary-search lookup)
+    std::vector<EntryRef> m_refs;       // parallel to m_paths: effective entry for each path
     std::unique_ptr<DirNode> m_root;
+    std::vector<std::pair<std::string, std::size_t>> m_extCounts;
     std::map<std::string, std::vector<EntryRef>> m_dntByBase; // lower basename -> refs (resource\ext\*.dnt)
-    // Lookup indexes into m_paths (4 bytes per path each, built once in rebuildIndex):
-    //   m_byBase      sorted by ASCII-lowercase file name, then lowercase full path
-    //   m_byLowerPath sorted by ASCII-lowercase full path (for findIgnoreCase/findFile/listDirectory)
+    // Lookup indexes into m_paths (built once in rebuildIndex):
+    //   m_byLowerPath sorted by ASCII-lowercase full path (findIgnoreCase/findFile/listDirectory)
+    //   m_baseHead/m_baseNext: open-addressed hash table of lowercase basenames -> chain of path
+    //     indexes in m_byLowerPath order (findAsset/findFile basename lookup); replaces the old
+    //     sorted m_byBase vector whose comparator dominated initial PAK load (~350 ms).
     // They replace the O(files) linear scans in findAsset/findIgnoreCase/findFile/listDirectory
     // (with 313k merged files a linear findAsset scan cost ~13 ms per uncached asset, causing the
     // first-play ACT stutter: 1.2 s of provider time over 150 frames of Skill_TerminusEdge).
-    std::vector<std::uint32_t> m_byBase;
     std::vector<std::uint32_t> m_byLowerPath;
+    std::vector<std::uint32_t> m_baseHead; // bucket slots: 0 empty, else head path index + 1
+    std::vector<std::uint32_t> m_baseNext; // parallel to m_paths: next path index + 1 in bucket chain
     mutable std::mutex m_assetCacheMutex; // findAsset may be called from audio/prefetch threads
     mutable std::unordered_map<std::string, EntryRef> m_assetCache; // (dir + NUL + lower name) -> resolved ref
     std::size_t m_totalBytes = 0;
