@@ -759,17 +759,17 @@ bool write_file_atomic(const std::string& path, const std::string& bytes, std::s
         }
         done += wrote;
     }
-    if (ok && !FlushFileBuffers(h)) {
-        werr = GetLastError();
-        ok = false;
-    }
+    // Note: do NOT FlushFileBuffers or MOVEFILE_WRITE_THROUGH here. On slow/network volumes a
+    // forced flush blocks the UI thread for ~330 ms, which produces visible frame hitches during
+    // the 1 s autosave. CloseHandle + atomic MoveFileExW already gives a consistent file for
+    // process crashes without synchronous disk rotation.
     CloseHandle(h);
     if (!ok) {
         DeleteFileW(temp.c_str());
         err = "cannot write temporary state file '" + wide_to_utf8(temp.wstring()) + "': " + win32_error_text(werr);
         return false;
     }
-    if (!MoveFileExW(temp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(temp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         const DWORD e = GetLastError();
         DeleteFileW(temp.c_str());
         err = "cannot replace state file '" + path + "': " + win32_error_text(e);

@@ -18,6 +18,10 @@ option(DNTOOLS_ENABLE_TRACY "Enable Tracy profiler instrumentation (TracyClient)
 # and other symbolizers. Disable with -DDNTOOLS_BUILD_PDB=OFF.
 option(DNTOOLS_BUILD_PDB "Generate CodeView debug info and .pdb files next to the executables" ON)
 
+# Standalone test executables + CTest entries (EXCLUDE_FROM_ALL; built on demand
+# via CTest fixtures, so the default build still only produces the two app exes).
+option(DNTOOLS_BUILD_TESTS "Register standalone tests as CTest targets" ON)
+
 # Always build statically linked binaries with full LTO: libc++, libc++abi, libunwind and
 # compiler-rt are linked into the executables (only Windows system DLLs remain imports).
 set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -flto=full")
@@ -56,6 +60,8 @@ set(DNTOOLS_SOURCES
             src/dnt/dnt_export.cpp
             # Viewers / asset parsers
             src/viewers/dds.cpp
+            src/viewers/image_formats.cpp
+            src/viewers/stage_ini.cpp
             src/viewers/act.cpp
             src/viewers/act_library.cpp
             src/viewers/effect.cpp
@@ -69,6 +75,7 @@ set(DNTOOLS_SOURCES
             src/viewers/ui_layout.cpp
             src/viewers/etworld.cpp
             src/viewers/etworld_scene.cpp
+            src/viewers/prop_table.cpp
             # Audio (MP3-in-WAV / OGG / WAV decoders, mixer, ACT signal-11 scheduler)
             src/audio/audio_decode.cpp
             src/audio/audio_player.cpp
@@ -157,3 +164,8 @@ foreach(target dntools dntools_cli)
     target_link_libraries(${target} PRIVATE ole32)
     target_link_options(${target} PRIVATE ${DNTOOLS_STATIC_LINK_FLAGS})
 endforeach()
+
+include(CTest) # defines BUILD_TESTING (default ON) and calls enable_testing()
+if(DNTOOLS_BUILD_TESTS AND BUILD_TESTING)
+    include(cmake/dntools_tests.cmake)
+endif()

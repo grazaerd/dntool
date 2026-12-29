@@ -26,9 +26,9 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
   - `uistring.xml` text mode for numeric columns, with clickable type badges.
   - Details bar with resolved strings and linked table labels.
   - Export to CSV, XLSX and XML.
-- **DDS images**
-  - DXT1/DXT3/DXT5 and uncompressed DDS textures decoded and shown on a DX11 texture with size, format and
-    average color information.
+- **Images (DDS and non-DDS)**
+  - DXT1/DXT3/DXT5 and uncompressed DDS textures, plus TGA, BMP, PNG and baseline JPEG decoded and shown on
+    a DX11 texture with size, format and average color information.
 - **3D mesh and animation viewer**
   - Selecting `.msh` or `.skn` opens the model with SKN materials and textures, skeletal animation and
     sibling `.ani`/`.act` files linked automatically.
@@ -56,16 +56,25 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
     dump.
 - **EtWorld map/grid viewer**
   - `mapdata\Infomation` or any `mapdata\grid\<grid>\GridInfo.ini` opens in a Preview/Structure viewer:
-    4-layer textured terrain blocks, static SKN/MSH props placed with the client transform, water planes and
-    a filterable grid picker across all 1,069 client grids; Structure lists terrain, props, event areas,
-    sound, decals and triggers. Camera matches the 3D viewer (orbit/look/pan/zoom/WASD/QE/F reset).
+    4-layer textured terrain blocks, static SKN/MSH props placed with the client transform, water planes with
+    generated alpha texture and river strips, optional Event Area / Decal / Navmesh overlays, a
+    `proptable.dnt`-driven **Animate prop** preview (ANI + ACT FX + audio) and a filterable grid picker
+    across all 1,069 client grids; Structure lists terrain, props, event areas, sound, decals and triggers.
+    Camera matches the 3D viewer (orbit/look/pan/zoom/WASD/QE/F reset).
+- **Stage `.ini` viewer**
+  - Binary sector `.ini` files (`default`, `grasstable`, `colbuild`, `navigation`, `copyinfo`) are shown as
+    structured dumps instead of raw bytes.
 - **Optional profiling**
   - Optional [Tracy](https://github.com/wolfpld/tracy) instrumentation (`-DDNTOOLS_ENABLE_TRACY=ON`, off by
     default) with frame marks and zones around the UI panels, file loading, 3D/effect rendering and `.ui`/DNT
     canvases.
 - **Desktop UI**
   - Docked Files, Viewer and Logs panels with visible splitters, dark theme, Korean font fallback, wrapped
-    logs, and saved window layout and viewer settings between runs.
+    logs with Export and `%APPDATA%\dntool\dntools.log` sink, cancellable background DNT search/export,
+    file-reference Open in the DNT details bar, and saved window layout and viewer settings between runs.
+- **Tests**
+  - CMake/CTest targets (`DNTOOLS_BUILD_TESTS`, default ON, `ctest --test-dir build-release --output-on-failure`)
+    for all standalone core, parser, renderer, audio, UI and persistence test programs.
 
 ## Requirements
 
@@ -134,13 +143,14 @@ Viewers open automatically from the Files panel by extension:
 | Extension | Viewer |
 | --- | --- |
 | `.dnt`, `.ext` | DNT table grid |
-| `.dds` | DDS image viewer |
+| `.dds`, `.tga`, `.bmp`, `.png`, `.jpg`, `.jpeg` | DDS / non-DDS image viewer (DX11 texture) |
 | `.msh`, `.skn` | 3D mesh and animation viewer (`.skn` uses its sibling `.msh`) |
 | `.act` | Playable ACT viewer (3D viewport + action list), or text dump when not playable |
 | `.ui` | UI layout viewer (Preview/Structure tabs) |
 | `mapdata\Infomation`, `*GridInfo.ini` | EtWorld map/grid viewer (Preview/Structure tabs) |
 | `.ani`, `.eff`, `.ptc`, `.skn` (no sibling `.msh`) | Text summary |
-| `.xml`, `.lua`, `.txt`, `.ini`, `.dmv` and similar | Text viewer |
+| binary stage `.ini` (`default`, `grasstable`, `colbuild`, `navigation`, `copyinfo`) | Structured `.ini` dump |
+| `.xml`, `.lua`, `.txt`, other `.ini`, `.dmv` and similar | Text viewer |
 | `.dat` shader packs | SHD0/SHD1 shader summary and extracted entry list |
 | Anything else | Metadata and hex preview |
 
@@ -172,8 +182,10 @@ with `&`, so use `dntools-cli.exe` there.
 
 ## Tests
 
-Test sources live in `test/` and are standalone console programs built with direct `clang++` commands; they
-are not CMake targets. Build commands are documented in each test file header and in [BUILD.md](BUILD.md).
+Test sources live in `test/` as standalone console programs registered as CMake/CTest targets
+(`DNTOOLS_BUILD_TESTS`, default ON): `ctest --test-dir build-release --output-on-failure` builds each test
+on demand (37 entries: 19 tests + 18 build fixtures, all passing). Direct `clang++` commands are also
+documented in each test file header and in [BUILD.md](BUILD.md).
 Some tests use local Dragon Nest PAK files as fixtures (expected under `L:\DragonNest`; see the test headers
 for overrides) and skip fixture-dependent checks when those files are not present.
 
@@ -183,6 +195,11 @@ for overrides) and skip fixture-dependent checks when those files are not presen
 | `shader_pack_test.cpp` | SHD0/SHD1 shader pack parsing and extraction |
 | `dnt_core_test.cpp` | DNT/EXT tables, `uistring.xml`, Connect IDs, CSV/XLSX/XML export |
 | `dds_test.cpp` | DDS decoding |
+| `image_formats_test.cpp` | TGA, BMP, PNG and baseline JPEG decoding |
+| `prop_table_test.cpp` | `proptable.dnt` lookup and client prop class dispatch |
+| `stage_ini_test.cpp` | Binary stage `.ini` parsers |
+| `etworld_test.cpp` | EtWorld formats, water, rivers and spatial overlays |
+| `ui_layout_test.cpp` | Eternity Engine UI file parsing |
 | `mesh_test.cpp` | MSH, SKN, ANI, materials and skinning |
 | `act_test.cpp` | ACT parsing, compound playlists, action matching and asset references |
 | `effect_test.cpp` | PTC/EFF parsers and animation tracks |

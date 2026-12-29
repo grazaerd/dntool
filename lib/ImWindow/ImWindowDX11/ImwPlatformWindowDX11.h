@@ -39,7 +39,7 @@ namespace ImWindow
 
 		virtual void						OnClientSize(int iClientWidth, int iClientHeight);
 		virtual void						OnBeforeClientSize(int iClientWidth, int iClientHeight);
-		virtual bool						UseCompositionSwapChain() const { return m_eType != E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW; }
+		virtual bool						UseCompositionSwapChain() const;
 
 		bool								CreateSwapChain();
 		bool								CreateRenderTargetView();

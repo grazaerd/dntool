@@ -300,6 +300,7 @@ std::vector<std::uint8_t> DntApp::readAssetBytes(const std::string& rawName) con
 
 DntApp::~DntApp() {
     stopAniIndexing();
+    cancelDntJob();
     m_openGen.fetch_add(1);
     m_relations.waitForWarmUp();
     if (m_jobThread.joinable()) m_jobThread.join();
@@ -316,13 +317,33 @@ void DntApp::init(ImWindow::ImwWindowManagerDX11* mgr) {
     m_relations.setProvider(m_workspace.familyProvider());
     m_meshRenderer.set_shader_pack_provider(
         [this](const std::string& name) -> std::vector<std::uint8_t> { return readAssetBytes(name); });
+
+    // Logs panel Export button (save dialog -> LogView::export_to_file) and optional log file sink.
+    dntui::app_log().set_export_callback([](std::string& out_path) {
+        out_path = dntui::save_file_dialog(dntui::active_window(), L"Export logs",
+                                           {{L"Text log (*.log;*.txt)", L"*.log;*.txt"}, {L"All Files (*.*)", L"*.*"}},
+                                           L"log");
+        return !out_path.empty();
+    });
+    const char* envLog = std::getenv("DNTOOL_LOG_FILE");
+    if (envLog && *envLog) {
+        if (!dntui::app_log().set_file_sink(envLog)) {
+            dntui::app_log().warn("Could not open log file sink: %s", envLog);
+        }
+    } else if (const char* appData = std::getenv("APPDATA"); appData && *appData) {
+        const std::string path = std::string(appData) + "\\dntool\\dntools.log";
+        if (dntui::app_log().set_file_sink(path)) {
+            dntui::app_log().info("Log file sink: %s", path.c_str());
+        }
+    }
     dntui::app_log().info("DNTool initialized (DX11 / ImGui / ImWindow)");
 }
 
 bool DntApp::wantsContinuousFrames() const {
-    if (jobRunning()) return true;
+    if (jobRunning() || m_dntJobRunning.load()) return true;
     if (m_kind == ViewerKind::Mesh && m_meshPlaying) return true;
     if (m_kind == ViewerKind::Act && m_meshPlaying) return true;
+    if (m_etPropPreview && m_meshPlaying) return true;
     return false;
 }
 
@@ -354,6 +375,8 @@ void DntApp::closeAll() {
     m_relations.setUiStringLookup(nullptr);
     m_uistring = dnt::UiStringLookup();
     m_uistringAttempted = false;
+    m_propTable.reset();
+    m_propTableAttempted = false;
     m_workspace.clear();
     m_filterBuf[0] = 0;
     m_lastFilter.clear();
@@ -379,6 +402,8 @@ void DntApp::loadPaks(const std::vector<std::string>& paths) {
     m_relations.setUiStringLookup(nullptr);
     m_uistring = dnt::UiStringLookup();
     m_uistringAttempted = false;
+    m_propTable.reset();
+    m_propTableAttempted = false;
 
     const auto t0 = std::chrono::steady_clock::now();
     std::string err;
@@ -407,6 +432,7 @@ void DntApp::loadPaks(const std::vector<std::string>& paths) {
 }
 
 void DntApp::clearViewer() {
+    cancelDntJob();
     stopAniIndexing();
     m_openGen.fetch_add(1);
     m_relationsReady.store(false);
@@ -475,8 +501,15 @@ void DntApp::clearViewer() {
     m_etWorldShowTerrain = true;
     m_etWorldShowProps = true;
     m_etWorldShowWater = true;
+    m_etWorldShowRivers = true;
+    m_etWorldShowEvents = false;
+    m_etWorldShowDecals = false;
+    m_etWorldShowNavmesh = false;
     m_etWorldSceneDirty = true;
     m_etWorldCameraNeedsReset = true;
+    m_etAnimatedProps.clear();
+    m_etAnimatedPropIndex = -1;
+    m_etPropPreview = false;
     if (m_meshRendererInit) {
         m_meshRenderer.set_action_effects(nullptr);
         m_meshRenderer.clear_terrain();
@@ -537,6 +570,14 @@ void DntApp::selectFile(const EntryRef& ref, const std::string& fullPath) {
             m_kind = ViewerKind::Default;
             m_textView.set_text("DDS decode failed (" + m_currentName + "): " + m_viewerError);
             dntui::app_log().error("DDS decode failed: %s: %s", m_currentName.c_str(), m_viewerError.c_str());
+        }
+    } else if (ext == "tga" || ext == "bmp" || ext == "png" || ext == "jpg" || ext == "jpeg") {
+        if (openImageFormat(bytes)) {
+            m_kind = ViewerKind::Image;
+        } else {
+            m_kind = ViewerKind::Default;
+            m_textView.set_text("Image decode failed (" + m_currentName + "): " + m_viewerError);
+            dntui::app_log().error("Image decode failed: %s: %s", m_currentName.c_str(), m_viewerError.c_str());
         }
     } else if (ext == "msh") {
         if (openMsh(bytes, fullPath)) {
@@ -754,6 +795,16 @@ void DntApp::selectFile(const EntryRef& ref, const std::string& fullPath) {
             m_kind = ViewerKind::Text;
             dntui::app_log().error("UI parse error: %s: %s", m_currentName.c_str(), m_viewerError.c_str());
         }
+    } else if (ext == "ini" && dnt::viewers::is_stage_ini_file(m_currentName)) {
+        // Binary stage/sector .ini files (default/grasstable/colbuild/navigation/copyinfo/...)
+        const dnt::viewers::StageIniResult r = dnt::viewers::parse_stage_ini(m_currentName, bytes);
+        if (r.ok) {
+            m_textView.set_text(r.text);
+            m_kind = ViewerKind::Text;
+        } else {
+            m_textView.set_bytes_auto(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            m_kind = ViewerKind::Text;
+        }
     } else if (isTextLikeExtension(ext)) {
         m_textView.set_bytes_auto(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         m_kind = ViewerKind::Text;
@@ -911,23 +962,103 @@ void DntApp::applyBadge(dntui::GridColumn& gc, const dnt::Column& c, int dataCol
     (void)toggleable;
 }
 
+void DntApp::cancelDntJob() {
+    m_dntCancel.store(true);
+    m_dntJobGen.fetch_add(1);
+    m_dntJobStatus.clear();
+    m_pendingSearchRows.clear();
+    m_pendingSearchQuery.clear();
+    m_pendingSearchGen = 0;
+    if (m_dntThread.joinable()) m_dntThread.join();
+    m_dntJobRunning.store(false);
+}
+
+// A read-only DntView snapshot for worker threads. Built on the UI thread so workers never read
+// the UI-owned DntView (which can be mutated by badge toggles / Connect IDs).
+struct DntViewSnapshot {
+    std::string sourceName;
+    std::vector<bool> textModes;
+    bool connectIds = true;
+};
+
+static DntViewSnapshot snapshotDntView(const dnt::DntTable& table, const dnt::DntView& uiView, bool connectIds) {
+    DntViewSnapshot s;
+    s.sourceName = uiView.sourceName();
+    s.connectIds = connectIds;
+    s.textModes.resize(table.fieldCount());
+    for (std::size_t c = 0; c < s.textModes.size(); ++c) s.textModes[c] = uiView.textMode(c);
+    return s;
+}
+
+static std::unique_ptr<dnt::DntView> makeDntView(const dnt::DntTable& table, const DntViewSnapshot& snap,
+                                                 const dnt::UiStringLookup& uistring, const dnt::DntRelations& relations) {
+    auto v = std::make_unique<dnt::DntView>(table, snap.sourceName, &uistring, &relations, snap.connectIds);
+    for (std::size_t c = 0; c < std::min(snap.textModes.size(), table.fieldCount()); ++c) {
+        if (snap.textModes[c]) v->setTextMode(c, true);
+    }
+    return v;
+}
+
 void DntApp::applySearch(const char* query) {
     if (!m_view || !m_table) return;
     const std::string q = trimCopy(query ? query : "");
-    const auto t0 = std::chrono::steady_clock::now();
+    cancelDntJob();
     if (q.empty()) {
         m_searchActive.clear();
         m_searchRows.clear();
-    } else {
-        m_searchRows = m_view->search(q);
-        m_searchActive = q;
+        rebuildDisplayRows();
+        updateDetails();
+        return;
     }
+    m_dntCancel.store(false);
+    const std::uint64_t gen = m_dntJobGen.load();
+    const dnt::DntTable* table = &*m_table;
+    const DntViewSnapshot snap = snapshotDntView(*table, *m_view, m_connectIds);
+    dntui::app_log().info("Search \"%s\" started (%zu rows)...", q.c_str(), table->rowCount());
+    m_dntJobStatus = "Searching \"" + q + "\"...";
+    m_dntJobRunning.store(true);
+    m_dntThread = std::thread([this, gen, table, snap, q]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto view = makeDntView(*table, snap, m_uistring, m_relations);
+        const std::string qLower = lowerAscii(q);
+        std::vector<std::uint32_t> found;
+        const std::size_t rows = table->rowCount();
+        bool cancelled = false;
+        for (std::size_t r = 0; r < rows; ++r) {
+            if ((r & 255) == 0 && (m_dntCancel.load() || m_dntJobGen.load() != gen)) {
+                cancelled = true;
+                break;
+            }
+            if (view->matchesRow(r, qLower)) found.push_back(static_cast<std::uint32_t>(r));
+        }
+        if (!cancelled && m_dntJobGen.load() == gen) {
+            m_pendingSearchRows = std::move(found);
+            m_pendingSearchQuery = q;
+            m_pendingSearchGen = gen;
+        }
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (cancelled) {
+            dntui::app_log().info("Search \"%s\" cancelled (%lld ms)", q.c_str(), ms);
+        } else if (m_dntJobGen.load() == gen) {
+            dntui::app_log().info("Search \"%s\": %zu row(s) in %lld ms", q.c_str(), m_pendingSearchRows.size(), ms);
+        }
+        m_dntJobRunning.store(false);
+    });
+}
+
+void DntApp::pollDntJob() {
+    if (m_dntJobRunning.load() || m_pendingSearchGen == 0) return;
+    const std::uint64_t gen = m_pendingSearchGen;
+    m_pendingSearchGen = 0;
+    if (gen != m_dntJobGen.load() || !m_table) return;
+    m_searchRows = std::move(m_pendingSearchRows);
+    m_pendingSearchRows.clear();
+    m_searchActive = std::move(m_pendingSearchQuery);
+    m_pendingSearchQuery.clear();
+    if (m_dntThread.joinable()) m_dntThread.join();
+    m_dntJobStatus.clear();
     rebuildDisplayRows();
     updateDetails();
-    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    if (!q.empty()) {
-        dntui::app_log().info("Search \"%s\": %zu row(s) in %lld ms", q.c_str(), m_searchRows.size(), ms);
-    }
 }
 
 void DntApp::rebuildDisplayRows() {
@@ -988,7 +1119,32 @@ void DntApp::toggleTextMode(int dataCol) {
     updateDetails();
 }
 
+// Extracts a PAK-relative asset reference from a raw DNT cell value (quoted or bare path).
+static std::string assetReferenceFromCell(std::string_view value) {
+    static const char* const kExts[] = {
+        "dds", "tga", "bmp", "png", "jpg", "jpeg", "skn", "msh", "ani", "act", "eff", "ptc",
+        "dnt", "ext", "ui", "ini", "xml", "lua", "txt", "wav", "ogg", "mp3", "dat", "dmv", "csv"};
+    std::string s = trimCopy(value);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        s = trimCopy(std::string_view(s).substr(1, s.size() - 2));
+    }
+    if (s.size() > 512) return {};
+    for (char& c : s) {
+        if (c == '/') c = '\\';
+    }
+    while (!s.empty() && (s.front() == '\\' || s.front() == '.')) s.erase(s.begin());
+    const std::size_t dot = s.rfind('.');
+    const std::size_t slash = s.rfind('\\');
+    if (dot == std::string::npos || slash == std::string::npos || dot < slash) return {};
+    const std::string ext = lowerAscii(std::string_view(s).substr(dot + 1));
+    for (const char* e : kExts) {
+        if (ext == e) return s;
+    }
+    return {};
+}
+
 void DntApp::updateDetails() {
+    m_detailsRef.clear();
     if (!m_table || !m_view) {
         m_details.clear();
         return;
@@ -1006,8 +1162,37 @@ void DntApp::updateDetails() {
                       m_table->rowId(dr));
         m_details = buf;
     } else {
-        m_details = m_view->describeCell(dr, static_cast<std::size_t>(gc - 1));
+        const std::size_t col = static_cast<std::size_t>(gc - 1);
+        m_details = m_view->describeCell(dr, col);
+        const std::string candidate = assetReferenceFromCell(m_table->format(dr, col));
+        if (!candidate.empty()) {
+            EntryRef ref{};
+            std::string found;
+            if (m_workspace.findFile(candidate, ref, &found)) {
+                m_detailsRef = found;
+            } else {
+                const std::size_t base = candidate.rfind('\\');
+                const std::string name = base == std::string::npos ? candidate : candidate.substr(base + 1);
+                if (m_workspace.findFile(name, ref, &found)) m_detailsRef = found;
+            }
+        }
     }
+}
+
+void DntApp::openDetailsReference() {
+    if (m_detailsRef.empty()) return;
+    EntryRef ref = m_workspace.find(m_detailsRef);
+    std::string path = m_detailsRef;
+    if (ref.pak < 0) {
+        std::string found;
+        if (!m_workspace.findFile(m_detailsRef, ref, &found)) {
+            dntui::app_log().warn("Referenced file not found: %s", path.c_str());
+            return;
+        }
+        path = found;
+    }
+    dntui::app_log().info("Opening referenced file: %s", path.c_str());
+    selectFile(ref, path);
 }
 
 std::string DntApp::dntInfoLine() const {
@@ -1033,7 +1218,6 @@ void DntApp::exportDnt(dnt::ExportFormat fmt) {
     const std::vector<std::uint32_t>* rows = nullptr;
     if (!m_searchActive.empty() || m_idSorted) rows = &m_displayRows;
 
-    const wchar_t* ext = fmt == dnt::ExportFormat::Csv ? L"csv" : (fmt == dnt::ExportFormat::Xlsx ? L"xlsx" : L"xml");
     const wchar_t* title = fmt == dnt::ExportFormat::Csv ? L"Export DNT as CSV" : (fmt == dnt::ExportFormat::Xlsx ? L"Export DNT as Excel" : L"Export DNT as XML");
     std::string initial = base + (fmt == dnt::ExportFormat::Csv ? ".csv" : (fmt == dnt::ExportFormat::Xlsx ? ".xlsx" : ".xml"));
     std::wstring wname = toWide(initial);
@@ -1049,18 +1233,38 @@ void DntApp::exportDnt(dnt::ExportFormat fmt) {
                                        {{L"XML (*.xml)", L"*.xml"}, {L"All Files (*.*)", L"*.*"}}, L"xml", wname.c_str());
     }
     if (path.empty()) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    try {
-        const std::string content = dnt::exportDnt(fmt, *m_table, m_view.get(), rows, base);
-        if (!dnt::writeFileBytes(path, content)) {
-            dntui::app_log().error("Export failed: could not write %s", path.c_str());
-            return;
+    cancelDntJob();
+    m_dntCancel.store(false);
+    const std::uint64_t gen = m_dntJobGen.load();
+    const dnt::DntTable* table = &*m_table;
+    const DntViewSnapshot snap = snapshotDntView(*table, *m_view, m_connectIds);
+    std::vector<std::uint32_t> rowCopy = rows ? *rows : std::vector<std::uint32_t>{};
+    const bool hasRows = rows != nullptr;
+    m_dntJobStatus = "Exporting " + base + "...";
+    m_dntJobRunning.store(true);
+    dntui::app_log().info("Export \"%s\" started...", path.c_str());
+    m_dntThread = std::thread([this, gen, table, snap, fmt, hasRows, rowCopy, path, base]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            auto view = makeDntView(*table, snap, m_uistring, m_relations);
+            const std::string content = dnt::exportDnt(fmt, *table, view.get(), hasRows ? &rowCopy : nullptr, base);
+            if (m_dntCancel.load() || m_dntJobGen.load() != gen) {
+                dntui::app_log().info("Export cancelled: %s", path.c_str());
+                m_dntJobRunning.store(false);
+                return;
+            }
+            if (!dnt::writeFileBytes(path, content)) {
+                dntui::app_log().error("Export failed: could not write %s", path.c_str());
+                m_dntJobRunning.store(false);
+                return;
+            }
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            dntui::app_log().info("Exported %s (%.1f KB) in %lld ms", path.c_str(), static_cast<double>(content.size()) / 1024.0, ms);
+        } catch (const std::exception& ex) {
+            dntui::app_log().error("Export failed: %s", ex.what());
         }
-        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        dntui::app_log().info("Exported %s (%.1f KB) in %lld ms", path.c_str(), static_cast<double>(content.size()) / 1024.0, ms);
-    } catch (const std::exception& ex) {
-        dntui::app_log().error("Export failed: %s", ex.what());
-    }
+        m_dntJobRunning.store(false);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,6 +1286,54 @@ bool DntApp::openDds(std::vector<std::uint8_t>& bytes) {
         return false;
     }
     m_image = std::move(*res.image);
+    if (!uploadImageTexture()) {
+        m_viewerError = "DX11 texture upload failed";
+        return false;
+    }
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%u x %u  |  %.*s  |  mips %u  |  avg #%02X%02X%02X", m_image.width, m_image.height,
+                  static_cast<int>(dnt::viewers::to_string(m_image.format).size()),
+                  dnt::viewers::to_string(m_image.format).data(), m_image.file_mip_count,
+                  static_cast<unsigned>(m_image.average_rgba[0] * 255.0f + 0.5f),
+                  static_cast<unsigned>(m_image.average_rgba[1] * 255.0f + 0.5f),
+                  static_cast<unsigned>(m_image.average_rgba[2] * 255.0f + 0.5f));
+    m_imageInfo = buf;
+    m_viewerError.clear();
+    return true;
+}
+
+bool DntApp::openImageFormat(std::vector<std::uint8_t>& bytes) {
+    const dnt::viewers::ImageDecodeResult res =
+        dnt::viewers::decode_image(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
+    if (!res.ok) {
+        m_viewerError = res.error;
+        return false;
+    }
+    m_image = dnt::viewers::DdsImage{};
+    m_image.width = res.width;
+    m_image.height = res.height;
+    m_image.format = dnt::viewers::DdsFormat::UncompressedRgba;
+    m_image.mip_count = 1;
+    m_image.file_mip_count = res.file_mip_count;
+    m_image.average_rgba = res.average_rgba;
+    m_image.mips.push_back({res.width, res.height, res.rgba});
+    if (!uploadImageTexture()) {
+        m_viewerError = "DX11 texture upload failed";
+        return false;
+    }
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%u x %u  |  %.*s  |  avg #%02X%02X%02X", m_image.width, m_image.height,
+                  static_cast<int>(dnt::viewers::to_string(res.format).size()),
+                  dnt::viewers::to_string(res.format).data(),
+                  static_cast<unsigned>(m_image.average_rgba[0] * 255.0f + 0.5f),
+                  static_cast<unsigned>(m_image.average_rgba[1] * 255.0f + 0.5f),
+                  static_cast<unsigned>(m_image.average_rgba[2] * 255.0f + 0.5f));
+    m_imageInfo = buf;
+    m_viewerError.clear();
+    return true;
+}
+
+bool DntApp::uploadImageTexture() {
     releaseImageTexture();
     if (m_device && !m_image.mips.empty()) {
         D3D11_TEXTURE2D_DESC desc{};
@@ -1108,16 +1360,8 @@ bool DntApp::openDds(std::vector<std::uint8_t>& bytes) {
             m_tex = nullptr;
         }
     }
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "%u x %u  |  %.*s  |  mips %u  |  avg #%02X%02X%02X", m_image.width, m_image.height,
-                  static_cast<int>(dnt::viewers::to_string(m_image.format).size()),
-                  dnt::viewers::to_string(m_image.format).data(), m_image.file_mip_count,
-                  static_cast<unsigned>(m_image.average_rgba[0] * 255.0f + 0.5f),
-                  static_cast<unsigned>(m_image.average_rgba[1] * 255.0f + 0.5f),
-                  static_cast<unsigned>(m_image.average_rgba[2] * 255.0f + 0.5f));
-    m_imageInfo = buf;
-    m_viewerError.clear();
-    return true;
+    if (!m_device) return true; // drawImageView displays the "DX11 device unavailable" hint
+    return m_tex != nullptr && m_srv != nullptr;
 }
 
 void DntApp::drawImageView() {
@@ -1676,6 +1920,10 @@ bool DntApp::openEtWorld(std::vector<std::uint8_t>&, const std::string& fullPath
     m_etWorldShowTerrain = true;
     m_etWorldShowProps = true;
     m_etWorldShowWater = true;
+    m_etWorldShowRivers = true;
+    m_etWorldShowEvents = false;
+    m_etWorldShowDecals = false;
+    m_etWorldShowNavmesh = false;
     return loadEtWorldGrid(gridName);
 }
 
@@ -1720,6 +1968,7 @@ bool DntApp::loadEtWorldGrid(const std::string& gridName) {
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     m_etWorld = std::move(world);
     m_etWorldGrid = gridName;
+    rebuildEtAnimatedProps();
     m_etWorldSceneDirty = true;
     m_etWorldCameraNeedsReset = true;
     m_textView.set_text(dnt::viewers::build_etworld_text(*m_etWorld, gridName));
@@ -1727,6 +1976,218 @@ bool DntApp::loadEtWorldGrid(const std::string& gridName) {
     dntui::app_log().info("EtWorld grid %s: %ux%u sectors, %u x %u units, tile %u (%lld ms, %zu warnings)",
                           gridName.c_str(), m_etWorld->grid.grid_x, m_etWorld->grid.grid_y, m_etWorld->grid.grid_width,
                           m_etWorld->grid.grid_height, m_etWorld->grid.tile_size, ms, m_etWorld->warnings.size());
+    return true;
+}
+
+void DntApp::ensurePropTable() {
+    if (m_propTableAttempted) return;
+    m_propTableAttempted = true;
+    EntryRef ref{};
+    m_workspace.findFile("resource\\ext\\proptable.dnt", ref, nullptr);
+    if (ref.pak < 0) {
+        dntui::app_log().warn("proptable.dnt not found in loaded PAKs - EtWorld prop classes unknown");
+        return;
+    }
+    std::vector<std::uint8_t> bytes;
+    if (!m_workspace.read(ref, bytes)) return;
+    auto parsed = dnt::viewers::PropTable::parse(bytes);
+    if (!parsed.ok) {
+        dntui::app_log().warn("proptable.dnt parse failed: %s", parsed.error.c_str());
+        return;
+    }
+    m_propTable.emplace(std::move(parsed.table));
+    dntui::app_log().info("proptable.dnt: %zu unique prop classes loaded", m_propTable->size());
+}
+
+void DntApp::rebuildEtAnimatedProps() {
+    m_etAnimatedProps.clear();
+    m_etAnimatedPropIndex = -1;
+    m_etPropPreview = false;
+    ensurePropTable();
+    if (!m_etWorld || !m_propTable || m_propTable->empty()) return;
+    std::unordered_set<std::string> seen;
+    for (const auto& sec : m_etWorld->sectors) {
+        for (const auto& p : sec.prop_info.props) {
+            if (!dnt::viewers::is_act_prop_class(m_propTable->classIdFor(p.name))) continue;
+            const dnt::viewers::PropTableRow* row = m_propTable->find(p.name);
+            if (!row || (row->aniName.empty() && row->actName.empty())) continue;
+            const std::string key = lowerAscii(p.name);
+            if (!seen.insert(key).second) continue;
+            EtAnimatedPropChoice c;
+            c.skin = p.name;
+            c.classId = row->classId;
+            c.aniName = row->aniName;
+            c.actName = row->actName;
+            c.defaultAction = row->defaultAction;
+            const float* pos = p.position.data();
+            c.seed = static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.unique_id)) * 0x9E3779B97F4A7C15ULL ^
+                     (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos[0] * 100.0f)) << 17) ^
+                     static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos[2] * 100.0f));
+            m_etAnimatedProps.push_back(std::move(c));
+        }
+    }
+    std::sort(m_etAnimatedProps.begin(), m_etAnimatedProps.end(),
+              [](const EtAnimatedPropChoice& a, const EtAnimatedPropChoice& b) { return lowerAscii(a.skin) < lowerAscii(b.skin); });
+}
+
+// Focuses one proptable-driven ActProp in the shared 3D viewer (ANI + ACT + FX + signal-11 audio),
+// replicating CDnWorldActProp::CreateObject (sub_140AF0BB0) with this app's existing mesh/ACT pipeline.
+bool DntApp::openEtWorldAnimatedProp(int index) {
+    if (index < 0 || index >= static_cast<int>(m_etAnimatedProps.size()) || !m_propTable) return false;
+    const EtAnimatedPropChoice& c = m_etAnimatedProps[static_cast<std::size_t>(index)];
+    const dnt::viewers::PropTableRow* row = m_propTable->find(c.skin);
+    if (!row) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    m_effectSystem.set_animation(nullptr, -1);
+    m_effectSystem.set_actions({});
+    if (m_audioSched) { m_audioSched->pause(); m_audioSched->clear(); }
+    m_audio.stop_voices();
+    m_meshTexCache.clear();
+    m_meshAniChoices.clear();
+    m_meshChoice = 0;
+    m_meshAnimIndex = -1;
+    m_meshFrame = 0.0f;
+    m_meshPlaying = true;
+    m_viewerWallTimeValid = false;
+    m_overrideAction = nullptr;
+    m_viewAct.reset();
+    m_actLib.reset();
+    m_currentActActions.clear();
+    m_actPlaybackFrames = 0;
+    m_meshActInfo.clear();
+
+    // 1) SKN + sibling MSH (client CreateAniObject loads SKN first, then ANI).
+    std::string propDir = "mapdata\\resource\\prop";
+    EntryRef skinRef = m_workspace.findAsset(c.skin, propDir);
+    std::vector<std::uint8_t> sknBytes;
+    dnt::viewers::Skn skn;
+    std::string perr;
+    bool hasSkn = skinRef.pak >= 0 && m_workspace.read(skinRef, sknBytes) &&
+                  dnt::viewers::parse_skn(std::span<const std::uint8_t>(sknBytes.data(), sknBytes.size()), skn, &perr);
+    if (const pak::Entry* e = skinRef.pak >= 0 ? m_workspace.entry(skinRef) : nullptr) {
+        const std::size_t slash = e->fullPath.rfind('\\');
+        if (slash != std::string::npos) propDir = e->fullPath.substr(0, slash + 1);
+    }
+    std::string mshPath;
+    EntryRef mshRef{};
+    if (hasSkn) {
+        const std::string stem = c.skin.size() > 4 ? c.skin.substr(0, c.skin.size() - 4) : c.skin;
+        mshRef = m_workspace.findIgnoreCase(propDir + stem + ".msh");
+        if (mshRef.pak < 0) mshRef = m_workspace.findAsset(skn.mshFileName, propDir);
+        if (mshRef.pak >= 0) {
+            if (const pak::Entry* e = m_workspace.entry(mshRef)) {
+                mshPath = e->fullPath;
+                std::vector<std::uint8_t> mshBytes;
+                dnt::viewers::Msh msh;
+                if (m_workspace.read(mshRef, mshBytes) && dnt::viewers::parse_msh(std::span<const std::uint8_t>(mshBytes.data(), mshBytes.size()), msh, &perr)) {
+                    m_mesh = std::move(msh);
+                    m_meshSkn = std::move(skn);
+                    m_meshHasSkn = true;
+                    m_meshDir = propDir;
+                } else {
+                    hasSkn = false;
+                }
+            }
+        } else {
+            hasSkn = false;
+        }
+    }
+    if (!hasSkn) {
+        m_mesh = dnt::viewers::Msh{};
+        m_meshSkn = dnt::viewers::Skn{};
+        m_meshHasSkn = false;
+        m_meshDir = propDir;
+    }
+
+    // 2) _AniName (bare filename or path; missing is non-fatal and yields rest pose).
+    if (!row->aniName.empty()) {
+        EntryRef aniRef = m_workspace.findAsset(row->aniName, propDir);
+        if (aniRef.pak < 0) aniRef = m_workspace.findAsset(row->aniName, "mapdata\\resource\\prop");
+        if (aniRef.pak >= 0) {
+            std::vector<std::uint8_t> aniBytes;
+            dnt::viewers::Ani ani;
+            if (const pak::Entry* e = m_workspace.entry(aniRef); e && m_workspace.read(aniRef, aniBytes) &&
+                dnt::viewers::parse_ani(std::span<const std::uint8_t>(aniBytes.data(), aniBytes.size()), ani, &perr)) {
+                m_meshAniChoices.emplace_back(e->fullPath, std::move(ani));
+                m_meshChoice = 0;
+            }
+        }
+    }
+
+    // 3) _ActName (compound text playlists flattened by ActLibrary).
+    if (!row->actName.empty()) {
+        EntryRef actRef = m_workspace.findAsset(row->actName, propDir);
+        if (actRef.pak < 0) actRef = m_workspace.findAsset(row->actName, "mapdata\\resource\\prop");
+        if (actRef.pak >= 0) {
+            std::vector<std::uint8_t> actBytes;
+            if (m_workspace.read(actRef, actBytes)) {
+                dnt::viewers::ActLibrary::FileProvider provider = [this, propDir](const std::string& name) -> std::optional<std::vector<std::uint8_t>> {
+                    EntryRef r = m_workspace.findAsset(name, propDir);
+                    if (r.pak < 0) return std::nullopt;
+                    std::vector<std::uint8_t> out;
+                    if (!m_workspace.read(r, out)) return std::nullopt;
+                    return out;
+                };
+                dnt::viewers::ActLibrary lib = dnt::viewers::ActLibrary::load_from_bytes(row->actName, std::move(actBytes), propDir, provider);
+                if (!lib.empty()) {
+                    m_actLib.emplace(std::move(lib));
+                    if (!m_actLib->acts().empty()) m_viewAct = m_actLib->acts().front();
+                    const auto& acts = m_actLib->actions();
+                    const std::string want = dnt::viewers::PropTable::pickDefaultAction(row->defaultAction, c.seed);
+                    const dnt::viewers::ActAction* chosen = nullptr;
+                    for (const dnt::viewers::ActAction* a : acts) {
+                        if (!want.empty() && lowerAscii(a->name) == lowerAscii(want)) { chosen = a; break; }
+                    }
+                    if (!chosen) {
+                        for (const dnt::viewers::ActAction* a : acts) if (!a->signals.empty()) { chosen = a; break; }
+                    }
+                    if (!chosen && !acts.empty()) chosen = acts.front();
+                    if (chosen) {
+                        m_overrideAction = chosen;
+                        int endFrame = chosen->length;
+                        for (const auto& sig : chosen->signals) endFrame = std::max(endFrame, sig.end_frame + 1);
+                        m_actPlaybackFrames = std::min(6000, std::max(1, endFrame));
+                        // Match action.link_ani_name against the loaded ANI's animation names.
+                        if (!m_meshAniChoices.empty()) {
+                            const auto& anims = m_meshAniChoices[0].second.animations;
+                            const std::string target = lowerAscii(chosen->link_ani_name);
+                            for (std::size_t i = 0; i < anims.size(); ++i) {
+                                if (!target.empty() && lowerAscii(anims[i].name) == target) {
+                                    m_meshAnimIndex = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                            if (m_meshAnimIndex < 0 && !anims.empty()) m_meshAnimIndex = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!m_meshRendererInit) {
+        m_meshRendererInit = m_meshRenderer.init(m_device, m_context);
+        if (!m_meshRendererInit) {
+            m_viewerError = "MeshRenderer init failed: " + m_meshRenderer.last_error();
+            return false;
+        }
+    }
+    m_meshRenderer.clear_terrain();
+    m_meshCam = dnt::viewers::Camera{};
+    m_meshCam.distance = 140.0f; // prop assets are smaller than a full character mesh
+    m_meshCam.pitch = -25.0f;
+    m_meshRenderer.set_background(m_meshBg[0], m_meshBg[1], m_meshBg[2]);
+    m_meshRenderer.set_show_grid(m_meshGrid);
+    m_meshRenderer.set_wireframe(m_meshWire);
+    m_meshRenderer.set_action_effects(&m_effectSystem);
+    m_meshRenderer.set_show_effects(m_showEffects);
+    reloadMeshScene();
+    m_etAnimatedPropIndex = index;
+    m_etPropPreview = true;
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    dntui::app_log().info("EtWorld animated prop %s: class %d (%s), ANI '%s', ACT '%s', action '%s', %lld ms",
+                          c.skin.c_str(), c.classId, dnt::viewers::to_string(static_cast<dnt::viewers::PropClass>(c.classId)).c_str(),
+                          c.aniName.c_str(), c.actName.c_str(), m_overrideAction ? m_overrideAction->name.c_str() : "(none)", ms);
     return true;
 }
 
@@ -1782,6 +2243,10 @@ void DntApp::rebuildEtWorldScene() {
     opts.terrain = m_etWorldShowTerrain;
     opts.props = m_etWorldShowProps;
     opts.water = m_etWorldShowWater;
+    opts.show_rivers = m_etWorldShowRivers;
+    opts.show_event_areas = m_etWorldShowEvents;
+    opts.show_decals = m_etWorldShowDecals;
+    opts.show_navmesh = m_etWorldShowNavmesh;
     dnt::viewers::EtWorldScene scene;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1821,18 +2286,25 @@ void DntApp::rebuildEtWorldScene() {
     }
     m_etWorldSceneDirty = false;
     const auto& st = m_etWorldScene.stats;
-    char buf[320];
+    char buf[512];
     std::snprintf(buf, sizeof(buf),
-                  "%s | %ux%u sectors, %u x %u units | terrain %d blocks / %d tris | props %d/%d (missing %d, failed %d) | water %d | textures %d/%d",
+                  "%s | %ux%u sectors, %u x %u units | terrain %d blocks / %d tris | props %d/%d (missing %d, failed %d) | water %d (+%d rivers, %d quads) | textures %d/%d",
                   m_etWorldGrid.c_str(), m_etWorld->grid.grid_x, m_etWorld->grid.grid_y, m_etWorld->grid.grid_width,
                   m_etWorld->grid.grid_height, st.terrain_blocks, st.terrain_triangles, st.props_loaded, st.props_total,
-                  st.props_missing_asset, st.props_failed, st.water_planes, st.textures_resolved,
-                  st.textures_resolved + st.textures_missing);
+                  st.props_missing_asset, st.props_failed, st.water_planes, st.river_count, st.river_quads,
+                  st.textures_resolved, st.textures_resolved + st.textures_missing);
+    if (st.event_area_overlays || st.decal_overlays || st.navmesh_cells) {
+        char extra[192];
+        std::snprintf(extra, sizeof(extra), " | overlays: events %d, decals %d, navmesh %d cells",
+                      st.event_area_overlays, st.decal_overlays, st.navmesh_cells);
+        std::strncat(buf, extra, sizeof(buf) - std::strlen(buf) - 1);
+    }
     m_etWorldSummary = buf;
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    dntui::app_log().info("EtWorld scene: %d terrain blocks (%d verts), %d/%d props, water %d, textures %d/%d, %lld ms",
+    dntui::app_log().info("EtWorld scene: %d terrain blocks (%d verts), %d/%d props, water %d (+%d rivers), alpha %d, overlays %d/%d/%d, textures %d/%d, %lld ms",
                           st.terrain_blocks, st.terrain_vertices, st.props_loaded, st.props_total, st.water_planes,
-                          st.textures_resolved, st.textures_resolved + st.textures_missing, ms);
+                          st.river_count, st.water_alpha_textures, st.event_area_overlays, st.decal_overlays,
+                          st.navmesh_cells, st.textures_resolved, st.textures_resolved + st.textures_missing, ms);
 }
 
 void DntApp::drawEtWorldCanvas() {
@@ -1953,6 +2425,58 @@ void DntApp::drawEtWorldViewer() {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(100.0f);
         ImGui::ColorEdit3("BG", m_meshBg, ImGuiColorEditFlags_NoInputs);
+        if (ImGui::Checkbox("Rivers", &m_etWorldShowRivers)) m_etWorldSceneDirty = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Water river strips from Water.ini (WATE v1)");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Event Areas", &m_etWorldShowEvents)) m_etWorldSceneDirty = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Low-alpha spatial boxes for EventAreaInfo regions, colored by control id");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Decals", &m_etWorldShowDecals)) m_etWorldSceneDirty = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Navmesh", &m_etWorldShowNavmesh)) m_etWorldSceneDirty = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Faint navigation.ini triangle overlay");
+        if (!m_etAnimatedProps.empty()) {
+            int pendingProp = -2; // -2 = none, -1 = back to map, >=0 = prop choice
+            std::string propLabel = "Animate prop (" + std::to_string(m_etAnimatedProps.size()) + ")...";
+            if (m_etPropPreview && m_etAnimatedPropIndex >= 0 &&
+                m_etAnimatedPropIndex < static_cast<int>(m_etAnimatedProps.size())) {
+                propLabel = m_etAnimatedProps[static_cast<std::size_t>(m_etAnimatedPropIndex)].skin;
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(260.0f);
+            if (ImGui::BeginCombo("##etworld_anim_prop", propLabel.c_str())) {
+                if (ImGui::Selectable("<< Back to full map", !m_etPropPreview)) pendingProp = -1;
+                for (std::size_t i = 0; i < m_etAnimatedProps.size(); ++i) {
+                    const auto& c = m_etAnimatedProps[i];
+                    const std::string item = c.skin + "  [class " + std::to_string(c.classId) + "]";
+                    if (ImGui::Selectable(item.c_str(), m_etPropPreview && static_cast<int>(i) == m_etAnimatedPropIndex)) {
+                        pendingProp = static_cast<int>(i);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Preview one proptable.dnt ActProp with its ANI + ACT actions, FX and audio");
+            }
+            if (pendingProp == -1) {
+                m_etPropPreview = false;
+                m_etAnimatedPropIndex = -1;
+                m_overrideAction = nullptr;
+                m_viewAct.reset();
+                m_actLib.reset();
+                m_currentActActions.clear();
+                m_effectSystem.set_animation(nullptr, -1);
+                m_effectSystem.set_actions({});
+                if (m_audioSched) { m_audioSched->pause(); m_audioSched->clear(); }
+                m_audio.stop_voices();
+                m_etWorldSceneDirty = true;
+                if (m_meshRendererInit) m_meshRenderer.set_action_effects(nullptr);
+            } else if (pendingProp >= 0) {
+                if (!openEtWorldAnimatedProp(pendingProp)) {
+                    dntui::app_log().warn("Animated prop preview failed for %s", m_etAnimatedProps[static_cast<std::size_t>(pendingProp)].skin.c_str());
+                }
+            }
+        }
     }
     dntui::pop_font();
     if (!m_etWorldSummary.empty()) {
@@ -1964,6 +2488,14 @@ void DntApp::drawEtWorldViewer() {
 
     if (!m_etWorldPreview) {
         m_textView.draw("##etworld_structure", ImGui::GetContentRegionAvail());
+        return;
+    }
+    if (m_etPropPreview) {
+        dntui::push_mono_font();
+        ImGui::TextUnformatted(m_meshInfo.c_str());
+        dntui::pop_font();
+        draw3DControlsRow();
+        draw3DCanvas(playbackFrameCount());
         return;
     }
     if (m_etWorldSceneDirty) rebuildEtWorldScene();
@@ -3155,7 +3687,7 @@ bool DntApp::ensureActMesh(const dnt::viewers::ActAction& action) {
 
 int DntApp::playbackFrameCount() const {
     const int animFc = m_meshRenderer.frame_count();
-    if (m_kind == ViewerKind::Act) return std::max({1, animFc, m_actPlaybackFrames});
+    if (m_kind == ViewerKind::Act || m_etPropPreview) return std::max({1, animFc, m_actPlaybackFrames});
     return animFc;
 }
 
@@ -3850,13 +4382,15 @@ void DntApp::drawDntToolbar() {
     m_rowHeight = m_grid.row_height(); // keep slider in sync when row height was dragged in the grid
     dntui::push_ui_font();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(dntInfoLine().c_str());
+    ImGui::TextUnformatted(m_dntJobRunning.load() ? m_dntJobStatus.c_str() : dntInfoLine().c_str());
     ImGui::SameLine();
     ImGui::SetNextItemWidth(200.0f);
     const bool enter = ImGui::InputTextWithHint("##dnt_search", "Search all columns...", m_searchBuf, sizeof(m_searchBuf),
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
-    if (ImGui::Button("Clear")) {
+    if (m_dntJobRunning.load()) {
+        if (ImGui::Button("Cancel")) cancelDntJob();
+    } else if (ImGui::Button("Clear")) {
         m_searchBuf[0] = 0;
         applySearch("");
     }
@@ -3910,6 +4444,12 @@ void DntApp::drawDntCanvas() {
     ImGui::PopTextWrapPos();
     ImGui::PopStyleColor();
     dntui::pop_font();
+    if (!m_detailsRef.empty()) {
+        const std::string base = baseNameOf(m_detailsRef);
+        ImGui::SameLine();
+        if (ImGui::Button(("Open " + base + "##dnt_ref").c_str())) openDetailsReference();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open referenced file in DNTool:\n%s", m_detailsRef.c_str());
+    }
 }
 
 // Toggles the rendered-viewer "Binary" inspection mode. The decoded viewer state (m_kind and
@@ -3995,6 +4535,7 @@ void DntApp::drawViewerPanel() {
     }
 
     if (m_kind == ViewerKind::Dnt) {
+        pollDntJob();
         if (m_relationsReady.exchange(false)) {
             m_grid.refresh();
             if (m_autoFitAll) m_grid.auto_fit_all();
@@ -4342,11 +4883,16 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
 
     dntui::PersistedState live = state;
     bool warnedSave = false;
+    std::string lastSavedJson; // skip redundant 1 s autosaves when nothing changed
     auto persistNow = [&]() {
         app.syncPersisted(live);
         dntui::capture_state(mgr, live); // layout JSON + main window rect/maximized
+        const std::string json = dntui::serialize_state(live);
+        if (json == lastSavedJson) return;
         std::string err;
-        if (!dntui::save_state(live, &err) && !err.empty() && !warnedSave) {
+        if (dntui::save_state(live, &err)) {
+            lastSavedJson = json;
+        } else if (!err.empty() && !warnedSave) {
             warnedSave = true;
             dntui::app_log().warn("State save failed: %s", err.c_str());
         }

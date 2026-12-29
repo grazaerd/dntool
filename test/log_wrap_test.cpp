@@ -26,6 +26,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -49,8 +52,10 @@ ImGuiContext* ImwPlatformWindow::GetContext() { return ImGui::GetCurrentContext(
 } // namespace ImWindow
 
 static int g_fail = 0;
+static int g_checks = 0;
 #define CHECK(cond)                                                             \
     do {                                                                        \
+        ++g_checks;                                                             \
         if (!(cond)) {                                                          \
             std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
             ++g_fail;                                                           \
@@ -468,6 +473,8 @@ static void test_autoscroll_and_wheel() {
 struct HostFrameInfo {
     float view_w = 0.0f;
     float view_h = 0.0f;
+    float toolbar_x = 0.0f;
+    float toolbar_y = 0.0f;
 };
 
 static void frame_in_host(dntui::LogView& lv, ImVec2 host_pos, ImVec2 host_size, HostFrameInfo* info = nullptr) {
@@ -485,6 +492,9 @@ static void frame_in_host(dntui::LogView& lv, ImVec2 host_pos, ImVec2 host_size,
     if (info) {
         info->view_w = av.x;
         info->view_h = av.y;
+        const ImVec2 cur = ImGui::GetCursorScreenPos();
+        info->toolbar_x = cur.x;
+        info->toolbar_y = cur.y;
     }
     lv.draw(kListId, av, true);
     ImGui::EndChild();
@@ -728,6 +738,303 @@ static void test_perf() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// all_text / export_to_file / Export callback / file sink tests
+// ---------------------------------------------------------------------------
+
+static std::filesystem::path test_output_dir() {
+    char exe[MAX_PATH];
+    const DWORD n = ::GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::filesystem::path dir = (n > 0 && n < MAX_PATH) ? std::filesystem::path(exe).parent_path() : std::filesystem::path();
+    if (dir.empty()) dir = std::filesystem::path("J:\\Temp\\opencode\\dntool_ui_check");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+static std::string read_all(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return {};
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+static std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) { out.push_back(text.substr(pos)); break; }
+        out.push_back(text.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return out;
+}
+
+// Verifies "[HH:MM:SS.mmm] " and returns the remainder ("[LEVEL] text").
+static std::string strip_timestamp(const std::string& line) {
+    if (line.size() < 16 || line[0] != '[' || line[13] != ']' || line[14] != ' ' || line[15] != '[') return {};
+    for (int i = 1; i <= 12; ++i) {
+        const char c = line[i];
+        if (i == 3 || i == 6) { if (c != ':') return {}; }
+        else if (i == 9) { if (c != '.') return {}; }
+        else if (c < '0' || c > '9') return {};
+    }
+    return line.substr(15);
+}
+
+static void test_text_and_export() {
+    std::printf("== all_text / export_to_file ==\n");
+    const std::filesystem::path dir = test_output_dir() / "log_export_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path out = dir / "export.txt";
+
+    struct Item { dntui::LogLevel lvl; std::string text; };
+    std::vector<Item> items = {
+        {dntui::LogLevel::Info, "plain ascii line"},
+        {dntui::LogLevel::Warn, "C:\\DragonNest\\resource\\ext\\npctable.dnt"},
+        {dntui::LogLevel::Error, "Korean \xEA\xB0\x80\xEB\x82\x98\xEC\x9D\x80 \xED\x95\x9C\xEA\xB8\x80"},
+        {dntui::LogLevel::Debug, ""},
+    };
+    const std::string big(300u * 1024u + 77u, 'Q'); // > 256 KB wrap cap: all_text/export keep it whole
+    items.push_back({dntui::LogLevel::Info, big});
+
+    dntui::LogView lv;
+    lv.show_timestamps = true;
+    for (const Item& it : items) lv.add(it.lvl, it.text);
+    lv.add(dntui::LogLevel::Warn, "multi one\nmulti two\nmulti three");
+    items.push_back({dntui::LogLevel::Warn, "multi one"});
+    items.push_back({dntui::LogLevel::Warn, "multi two"});
+    items.push_back({dntui::LogLevel::Warn, "multi three"});
+    lv.addf(dntui::LogLevel::Error, "formatted %d %s", 7, "ok");
+    items.push_back({dntui::LogLevel::Error, "formatted 7 ok"});
+
+    CHECK(lv.line_count() == items.size());
+    const std::vector<std::string> snap = lv.snapshot();
+    CHECK(snap.size() == items.size());
+    const std::string all = lv.all_text();
+    const std::vector<std::string> all_lines = split_lines(all);
+    CHECK(all_lines.size() == items.size());
+    CHECK(!all.empty() && all.back() == '\n');
+    CHECK(all.find(big) != std::string::npos);
+    bool content_ok = true;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i >= snap.size() || i >= all_lines.size()) { content_ok = false; break; }
+        if (snap[i] != all_lines[i]) content_ok = false;
+        if (strip_timestamp(all_lines[i]) != formatted(items[i].lvl, false, items[i].text)) content_ok = false;
+    }
+    CHECK(content_ok);
+
+    lv.show_timestamps = false;
+    const std::vector<std::string> no_ts = split_lines(lv.all_text());
+    bool no_ts_ok = no_ts.size() == items.size();
+    for (std::size_t i = 0; i < items.size() && no_ts_ok; ++i)
+        if (no_ts[i] != formatted(items[i].lvl, false, items[i].text)) no_ts_ok = false;
+    CHECK(no_ts_ok);
+    lv.show_timestamps = true;
+
+    CHECK(lv.export_to_file(out.string()));
+    CHECK(read_all(out) == all);
+    CHECK(!lv.export_to_file(""));
+    CHECK(!lv.export_to_file(dir.string()));                // directory, not a file
+    CHECK(!lv.export_to_file((out / "child.txt").string())); // parent is a regular file
+    CHECK(read_all(out) == all);                             // failures must not truncate
+    std::filesystem::remove_all(dir, ec);
+}
+
+static ImVec2 toolbar_export_center(const HostFrameInfo& info, float avail_w, const char* count_buf) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    auto checkbox_w = [&](const char* label) {
+        return ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
+    };
+    auto button_w = [&](const char* label) {
+        return ImGui::CalcTextSize(label).x + st.FramePadding.x * 2.0f;
+    };
+    const float before[] = { checkbox_w("Auto-scroll"), checkbox_w("Timestamps"), checkbox_w("Wrap"),
+                             button_w("Copy all"), button_w("Clear") };
+    const float export_w = button_w("Export");
+    float x = info.toolbar_x;
+    for (float bw : before) x += bw + st.ItemSpacing.x;
+    // Mirrors LogView::draw's greedy place() on a wide single-row toolbar.
+    CHECK(x + export_w + st.ItemSpacing.x + std::min(ImGui::CalcTextSize(count_buf).x, avail_w) <= info.toolbar_x + avail_w + 0.5f);
+    return ImVec2(x + export_w * 0.5f, info.toolbar_y + ImGui::GetFrameHeight() * 0.5f);
+}
+
+static void click_at(dntui::LogView& lv, ImVec2 pt, ImVec2 pos, ImVec2 size) {
+    HostFrameInfo info;
+    frame_in_host(lv, pos, size, &info); // settle with mouse up
+    ImGui::GetIO().AddMousePosEvent(pt.x, pt.y);
+    frame_in_host(lv, pos, size, &info); // hover
+    ImGui::GetIO().AddMouseButtonEvent(0, true);
+    frame_in_host(lv, pos, size, &info); // MouseClicked[0] -> Button()
+    ImGui::GetIO().AddMouseButtonEvent(0, false);
+    frame_in_host(lv, pos, size, &info);
+    ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+}
+
+static void test_export_callback() {
+    std::printf("== toolbar Export callback ==\n");
+    const std::filesystem::path dir = test_output_dir() / "log_callback_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string out = (dir / "callback_export.txt").string();
+
+    dntui::LogView lv;
+    lv.add(dntui::LogLevel::Info, "alpha");
+    lv.add(dntui::LogLevel::Warn, "beta");
+    lv.add(dntui::LogLevel::Error, "gamma");
+    const std::string before = lv.all_text();
+    char count_buf[96];
+    std::snprintf(count_buf, sizeof(count_buf), "%zu lines", lv.line_count());
+
+    const ImVec2 pos(20.0f, 20.0f);
+    const ImVec2 size(1400.0f, 320.0f);
+    HostFrameInfo info;
+    frame_in_host(lv, pos, size, &info);
+    const ImVec2 center = toolbar_export_center(info, info.view_w, count_buf);
+    std::printf("  export button center=(%.1f,%.1f) toolbar=(%.1f,%.1f)\n", center.x, center.y, info.toolbar_x, info.toolbar_y);
+
+    int calls = 0;
+    bool confirm = true;
+    std::string chosen = out;
+    lv.set_export_callback([&](std::string& path) {
+        ++calls;
+        path = chosen;
+        return confirm;
+    });
+    click_at(lv, center, pos, size);
+    CHECK(calls == 1);
+    CHECK(read_all(out) == before); // status line is appended after the export
+    CHECK(lv.line_count() == 4);
+    bool status_ok = false;
+    for (const std::string& l : lv.snapshot())
+        if (l.find("Log exported: " + out + " (3 lines)") != std::string::npos) status_ok = true;
+    CHECK(status_ok);
+
+    // Cancel: callback returns false -> no export, no status line.
+    std::filesystem::remove(out, ec);
+    confirm = false;
+    const std::size_t lines_before = lv.line_count();
+    click_at(lv, center, pos, size);
+    CHECK(calls == 2);
+    CHECK(!std::filesystem::exists(out, ec));
+    CHECK(lv.line_count() == lines_before);
+
+    // Confirmed but unwritable path -> failure status line, no crash.
+    confirm = true;
+    chosen.clear();
+    click_at(lv, center, pos, size);
+    CHECK(calls == 3);
+    bool fail_ok = false;
+    for (const std::string& l : lv.snapshot())
+        if (l.find("Log export failed:") != std::string::npos) fail_ok = true;
+    CHECK(fail_ok);
+    CHECK(lv.line_count() == lines_before + 1);
+
+    // No callback -> Export button hidden, clicking the same spot is harmless.
+    lv.set_export_callback(nullptr);
+    click_at(lv, center, pos, size);
+    CHECK(calls == 3);
+    CHECK(lv.line_count() == lines_before + 1);
+    std::filesystem::remove_all(dir, ec);
+}
+
+static void test_file_sink() {
+    std::printf("== file sink ==\n");
+    const std::filesystem::path dir = test_output_dir() / "log_sink_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const std::filesystem::path sink = dir / "nested" / "deep" / "dntools.log";
+
+    dntui::LogView lv;
+    CHECK(lv.file_sink_path().empty());
+    CHECK(lv.set_file_sink(sink.string())); // creates missing parent directories
+    CHECK(lv.file_sink_path() == sink.string());
+    CHECK(std::filesystem::exists(sink, ec));
+
+    lv.show_timestamps = false; // the sink must still include timestamp + level
+    struct Item { dntui::LogLevel lvl; std::string text; };
+    std::vector<Item> items = {
+        {dntui::LogLevel::Info, "hello sink"},
+        {dntui::LogLevel::Warn, "C:\\path\\with\\backslashes"},
+        {dntui::LogLevel::Error, "Korean \xEA\xB0\x80\xEB\x82\x98\xEC\x9D\x80"},
+        {dntui::LogLevel::Debug, ""},
+    };
+    for (const Item& it : items) lv.add(it.lvl, it.text);
+    lv.addf(dntui::LogLevel::Info, "formatted value=%d", 42);
+    items.push_back({dntui::LogLevel::Info, "formatted value=42"});
+    lv.warn("vararg %s", "warn");
+    items.push_back({dntui::LogLevel::Warn, "vararg warn"});
+    lv.add(dntui::LogLevel::Error, "multi A\nmulti B\nmulti C");
+    items.push_back({dntui::LogLevel::Error, "multi A"});
+    items.push_back({dntui::LogLevel::Error, "multi B"});
+    items.push_back({dntui::LogLevel::Error, "multi C"});
+
+    const std::string sink_text = read_all(sink);
+    const std::vector<std::string> sink_lines = split_lines(sink_text);
+    CHECK(sink_lines.size() == items.size());
+    CHECK(!sink_text.empty() && sink_text.back() == '\n');
+    bool fmt_ok = true;
+    for (std::size_t i = 0; i < items.size() && i < sink_lines.size(); ++i)
+        if (strip_timestamp(sink_lines[i]) != formatted(items[i].lvl, false, items[i].text)) fmt_ok = false;
+    CHECK(fmt_ok);
+    lv.show_timestamps = true;
+    CHECK(sink_text == lv.all_text()); // exact same format as all_text()
+
+    // Failed sink installs keep the active sink intact; empty path rejected.
+    CHECK(!lv.set_file_sink(""));
+    CHECK(!lv.set_file_sink((sink / "child.log").string()));
+    CHECK(lv.file_sink_path() == sink.string());
+    lv.info("still active");
+    CHECK(read_all(sink) == lv.all_text());
+
+    // clear_file_sink stops writes; re-opening appends rather than truncates.
+    lv.clear_file_sink();
+    CHECK(lv.file_sink_path().empty());
+    const std::string before_close = read_all(sink);
+    lv.info("not written to sink");
+    CHECK(read_all(sink) == before_close);
+    CHECK(lv.set_file_sink(sink.string()));
+    lv.info("appended after reopen");
+    const std::string appended = lv.snapshot().back() + "\n";
+    const std::string reopened = read_all(sink);
+    CHECK(reopened == before_close + appended); // append mode; the skipped line isn't backfilled
+    CHECK(reopened.find(before_close) == 0);
+    lv.clear_file_sink();
+
+    // Concurrent appenders: exact line count, no re-entrancy, no lost/corrupted lines.
+    dntui::LogView mt;
+    CHECK(mt.set_file_sink((dir / "concurrent.log").string()));
+    constexpr int kThreads = 4, kPerThread = 250;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&mt, t]() {
+            for (int i = 0; i < kPerThread; ++i)
+                mt.add(dntui::LogLevel::Info, "t" + std::to_string(t) + " line " + std::to_string(i));
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    mt.clear_file_sink();
+    CHECK(mt.line_count() == kThreads * kPerThread);
+    const std::vector<std::string> lines = split_lines(read_all(dir / "concurrent.log"));
+    CHECK(lines.size() == kThreads * kPerThread);
+    std::set<std::string> got, expect;
+    bool all_formatted = true;
+    for (const std::string& l : lines) {
+        const std::string body = strip_timestamp(l);
+        if (body.empty()) all_formatted = false;
+        got.insert(body);
+    }
+    for (int t = 0; t < kThreads; ++t)
+        for (int i = 0; i < kPerThread; ++i)
+            expect.insert(formatted(dntui::LogLevel::Info, false, "t" + std::to_string(t) + " line " + std::to_string(i)));
+    CHECK(all_formatted);
+    CHECK(got == expect);
+    std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     init_imgui_and_fonts();
@@ -746,8 +1053,12 @@ int main() {
     test_autoscroll_and_wheel();
     test_resize_and_clipped_child();
     test_threading();
+    test_text_and_export();
+    test_export_callback();
+    test_file_sink();
     test_perf();
 
-    std::printf(g_fail == 0 ? "\nALL LOG WRAP TESTS PASSED\n" : "\n%d LOG WRAP CHECK(S) FAILED\n", g_fail);
+    if (g_fail == 0) std::printf("\nALL LOG WRAP TESTS PASSED (%d checks, 0 failures)\n", g_checks);
+    else std::printf("\n%d LOG WRAP CHECK(S) FAILED (%d checks)\n", g_fail, g_checks);
     return g_fail == 0 ? 0 : 1;
 }

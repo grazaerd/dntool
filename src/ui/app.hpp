@@ -41,6 +41,9 @@
 #include "audio/audio_player.hpp"
 #include "viewers/act_library.hpp"
 #include "viewers/dds.hpp"
+#include "viewers/image_formats.hpp"
+#include "viewers/stage_ini.hpp"
+#include "viewers/prop_table.hpp"
 #include "viewers/effect_system.hpp"
 #include "viewers/msh.hpp"
 #include "viewers/skn.hpp"
@@ -127,10 +130,13 @@ private:
     void buildDntColumns();
     void applyBadge(dntui::GridColumn& gc, const dnt::Column& c, int dataCol);
     void applySearch(const char* query);
+    void cancelDntJob();
+    void pollDntJob();
     void rebuildDisplayRows();
     void toggleIdSort();
     void toggleTextMode(int dataCol);
     void updateDetails();
+    void openDetailsReference();
     void exportDnt(dnt::ExportFormat fmt);
     void drawDntToolbar();
     void drawDntCanvas();
@@ -138,6 +144,8 @@ private:
 
     // Image
     bool openDds(std::vector<std::uint8_t>& bytes);
+    bool openImageFormat(std::vector<std::uint8_t>& bytes);
+    bool uploadImageTexture();
     void releaseImageTexture();
     void drawImageView();
 
@@ -162,6 +170,18 @@ private:
     void drawEtWorldCanvas();
     void resetEtWorldCamera();
     void enumerateEtWorldGrids(const std::string& worldFolder);
+    void ensurePropTable();
+    void rebuildEtAnimatedProps();
+    bool openEtWorldAnimatedProp(int index);
+
+    struct EtAnimatedPropChoice {
+        std::string skin;
+        int classId = 0;
+        std::string aniName;
+        std::string actName;
+        std::string defaultAction;
+        std::uint64_t seed = 0;
+    };
 
     // Mesh / skeleton animation (MSH + SKN + ANI + ACT)
     bool openMsh(std::vector<std::uint8_t>& bytes, const std::string& fullPath);
@@ -261,7 +281,18 @@ private:
     bool m_idSorted = false;
     bool m_idSortAsc = true;
     std::string m_details;
+    std::string m_detailsRef; // workspace path extracted from the selected cell (file-reference Open)
     std::atomic<bool> m_relationsReady{false};
+    // Background DNT search / export job (UI-thread ownership of m_table/m_view; worker gets a
+    // read-only DntView copy). clearViewer/loadPaks join m_dntThread before touching the table.
+    std::thread m_dntThread;
+    std::atomic<bool> m_dntJobRunning{false};
+    std::atomic<bool> m_dntCancel{false};
+    std::atomic<std::uint64_t> m_dntJobGen{0};
+    std::string m_dntJobStatus;
+    std::vector<std::uint32_t> m_pendingSearchRows;
+    std::string m_pendingSearchQuery;
+    std::uint64_t m_pendingSearchGen = 0;
 
     // Text / default viewer state
     dntui::TextView m_textView;
@@ -293,8 +324,17 @@ private:
     bool m_etWorldShowTerrain = true;
     bool m_etWorldShowProps = true;
     bool m_etWorldShowWater = true;
+    bool m_etWorldShowRivers = true;
+    bool m_etWorldShowEvents = false;
+    bool m_etWorldShowDecals = false;
+    bool m_etWorldShowNavmesh = false;
     bool m_etWorldSceneDirty = true;
     bool m_etWorldCameraNeedsReset = true;
+    std::optional<dnt::viewers::PropTable> m_propTable;
+    bool m_propTableAttempted = false;
+    std::vector<EtAnimatedPropChoice> m_etAnimatedProps;
+    int m_etAnimatedPropIndex = -1;
+    bool m_etPropPreview = false;
 
     // 3D mesh / animation viewer state
     dnt::viewers::MeshRenderer m_meshRenderer;

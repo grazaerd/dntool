@@ -16,6 +16,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -47,7 +50,23 @@ public:
     std::string all_text() const;
     bool export_to_file(const std::string& utf8_path) const; // UTF-8 text, '\n' line endings
 
-    // UI thread only.  Toolbar (Auto-scroll / Timestamps / Wrap / Copy all / Clear / counts) +
+    // Optional Export button callback (UI thread only).  The callback shows a save dialog and
+    // fills `out_path` (UTF-8); returning true confirms the export.  With no callback installed
+    // the Export button is hidden (no dialog is shown by LogView itself, so this header has no
+    // dependency on file_dialog.cpp).  On success/failure a status line is appended to the log.
+    void set_export_callback(std::function<bool(std::string& out_path)> cb);
+
+    // Optional automatic file sink (any thread may configure/clear it; UI thread recommended).
+    // set_file_sink() creates missing parent directories and opens the UTF-8 path in append
+    // binary mode; returns false (leaving the current sink unchanged) if the file cannot be
+    // opened.  Each add()/add_v() writes "[HH:MM:SS.mmm] [LEVEL] text\n" (always with timestamp
+    // and level, regardless of show_timestamps) and flushes it under the ring-buffer mutex.
+    // The sink never calls add() (no re-entrancy).  file_sink_path() is a UI-thread query.
+    bool set_file_sink(const std::string& utf8_path);
+    void clear_file_sink();
+    const std::string& file_sink_path() const;
+
+    // UI thread only.  Toolbar (Auto-scroll / Timestamps / Wrap / Copy all / Export / Clear / counts) +
     // virtualized list.  draw_list() draws only the list (inside your own child).
     void draw(const char* id, ImVec2 size = ImVec2(0.0f, 0.0f), bool show_toolbar = true);
     void draw_list(const char* id, ImVec2 size = ImVec2(0.0f, 0.0f));
@@ -88,6 +107,7 @@ private:
     };
 
     void add_v(LogLevel level, const char* fmt, std::va_list ap);
+    void write_sink_locked(const Entry& e); // caller holds m_mutex; never calls add()
     static std::string format_entry(const Entry& e, bool with_ts, bool with_level);
     static ViewLine make_view_line(const Entry& e, bool with_ts);
     ImU32 level_color(LogLevel l) const;
@@ -107,6 +127,9 @@ private:
     std::size_t m_max_line_bytes = 0; // drives the horizontal scrollbar estimate (wrap off)
     std::uint64_t m_version = 0;
     std::uint64_t m_next_seq = 0;
+    std::function<bool(std::string&)> m_exportCallback; // UI thread
+    std::ofstream m_sink;          // guarded by m_mutex
+    std::string m_sinkPath;        // guarded by m_mutex (query from UI thread)
 
     // ---- UI-thread state (never touched by appenders; not guarded by m_mutex) ----
     std::deque<ViewLine> m_view;

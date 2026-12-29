@@ -34,7 +34,20 @@ ImwWindowManagerDX11::~ImwWindowManagerDX11()
 
 bool ImwWindowManagerDX11::InternalInit()
 {
-	HRESULT iResult = CreateDXGIFactory1( __uuidof( IDXGIFactory2 ), (void**)&m_pDXGIFactory );
+	// Resolve DXGI factory creation dynamically. Older Windows (7 / 8.0) lacks IDXGIFactory2
+	// (and CreateDXGIFactory2), so fall back to IDXGIFactory with the legacy BitBlt swap chain
+	// instead of producing a hard "Entry Point Not Found" failure at process startup.
+	typedef HRESULT (WINAPI *CreateDXGIFactoryFn)( REFIID, void** );
+	HMODULE hDxgi = LoadLibraryW( L"dxgi.dll" );
+	CreateDXGIFactoryFn pCreate1 = hDxgi ? (CreateDXGIFactoryFn)GetProcAddress( hDxgi, "CreateDXGIFactory1" ) : NULL;
+	CreateDXGIFactoryFn pCreate0 = hDxgi ? (CreateDXGIFactoryFn)GetProcAddress( hDxgi, "CreateDXGIFactory" ) : NULL;
+	HRESULT iResult = E_FAIL;
+	if( pCreate1 != NULL )
+		iResult = pCreate1( __uuidof( IDXGIFactory2 ), (void**)&m_pDXGIFactory );
+	if( FAILED( iResult ) && pCreate1 != NULL )
+		iResult = pCreate1( __uuidof( IDXGIFactory ), (void**)&m_pDXGIFactory );
+	if( FAILED( iResult ) && pCreate0 != NULL )
+		iResult = pCreate0( __uuidof( IDXGIFactory ), (void**)&m_pDXGIFactory );
 	if( FAILED( iResult ) )
 	{
 		char pErrorMessage[1024];

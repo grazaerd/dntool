@@ -45,6 +45,18 @@ const char* level_tag(LogLevel l) {
     return "INFO ";
 }
 
+// Windows UTF-8 path -> native path (keeps Unicode paths working with std::filesystem/ofstream
+// without depending on file_dialog.cpp).
+std::filesystem::path utf8_to_path(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int wn = ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (wn <= 1) return {};
+    std::wstring wide(static_cast<std::size_t>(wn), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide.data(), wn) != wn) return {};
+    wide.resize(static_cast<std::size_t>(wn - 1));
+    return std::filesystem::path(std::move(wide));
+}
+
 // Decodes one UTF-8 code point; returns the number of bytes consumed (>= 1).
 std::size_t utf8_decode(const char* s, const char* end, unsigned int& cp) {
     const unsigned char c = static_cast<unsigned char>(*s);
@@ -111,6 +123,7 @@ void LogView::add(LogLevel level, std::string_view text) {
         e.text.assign(part.data(), part.size());
         e.seq = ++m_next_seq;
         m_max_line_bytes = std::max(m_max_line_bytes, e.text.size() + 26);
+        if (m_sink) write_sink_locked(e); // same lock as the ring buffer; never calls add()
         m_entries.push_back(std::move(e));
         if (m_entries.size() > m_capacity) {
             m_entries.pop_front();
@@ -242,16 +255,60 @@ std::vector<std::string> LogView::snapshot() const {
 }
 
 bool LogView::export_to_file(const std::string& utf8_path) const {
-    // utf8_path -> wide (UTF-8 path conversion kept local to avoid depending on file_dialog.cpp).
-    const int wn = ::MultiByteToWideChar(CP_UTF8, 0, utf8_path.c_str(), -1, nullptr, 0);
-    if (wn <= 1) return false;
-    std::wstring wide(static_cast<std::size_t>(wn - 1), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, utf8_path.c_str(), -1, wide.data(), wn);
-    std::ofstream out(std::filesystem::path(wide), std::ios::binary | std::ios::trunc);
+    const std::filesystem::path path = utf8_to_path(utf8_path);
+    if (path.empty()) return false;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) return false;
     const std::string text = all_text();
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     return out.good();
+}
+
+void LogView::write_sink_locked(const Entry& e) {
+    // m_mutex is held by add(); do not call add() here (no re-entrancy).
+    if (!m_sink) return;
+    const std::string line = format_entry(e, true, true);
+    m_sink.write(line.data(), static_cast<std::streamsize>(line.size()));
+    m_sink.put('\n');
+    m_sink.flush();
+    if (!m_sink) {
+        // Disk full / device error: stop trying rather than spamming failures on every line.
+        m_sink.close();
+        m_sinkPath.clear();
+    }
+}
+
+void LogView::set_export_callback(std::function<bool(std::string& out_path)> cb) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_exportCallback = std::move(cb);
+}
+
+bool LogView::set_file_sink(const std::string& utf8_path) {
+    const std::filesystem::path path = utf8_to_path(utf8_path);
+    if (path.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) return false;
+    }
+    std::ofstream file(path, std::ios::binary | std::ios::app);
+    if (!file) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_sink = std::move(file);
+    m_sinkPath = utf8_path;
+    return true;
+}
+
+void LogView::clear_file_sink() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_sink) m_sink.close();
+    m_sinkPath.clear();
+}
+
+const std::string& LogView::file_sink_path() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_sinkPath;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +603,12 @@ void LogView::draw(const char* id, ImVec2 size, bool show_toolbar) {
             row_has_item = true;
         };
 
+        std::function<bool(std::string&)> export_cb;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            export_cb = m_exportCallback;
+        }
+
         push_ui_font();
         ImGui::PushID(this);
         place(checkbox_w("Auto-scroll"));
@@ -562,6 +625,17 @@ void LogView::draw(const char* id, ImVec2 size, bool show_toolbar) {
         }
         place(button_w("Clear"));
         if (ImGui::Button("Clear")) clear();
+        if (export_cb) {
+            place(button_w("Export"));
+            if (ImGui::Button("Export")) {
+                std::string path;
+                if (export_cb(path)) {
+                    if (export_to_file(path)) info("Log exported: %s (%zu lines)", path.c_str(), line_count());
+                    else error("Log export failed: %s", path.c_str());
+                }
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Export all log lines to a UTF-8 text file");
+        }
         place(std::min(count_w, avail_w));
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", count_buf);

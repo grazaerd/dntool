@@ -366,6 +366,30 @@ bool ImwPlatformWindowDX11::Init(ImwPlatformWindow* pMain)
 	return false;
 }
 
+// Composition swap chain requires IDXGIFactory2 / DirectComposition (Windows 8.1+). On older
+// systems the window must keep its normal redirection surface for the legacy BitBlt swap chain.
+bool ImwPlatformWindowDX11::UseCompositionSwapChain() const
+{
+	if (m_eType == E_PLATFORM_WINDOW_TYPE_DRAG_PREVIEW)
+		return false;
+	static const bool bSupported = []() -> bool {
+		// Do not use GetVersionExW: unmanifested binaries report 6.2 on Windows 10/11, which
+		// would wrongly disable the composition path. Probe the required exports instead.
+		HMODULE hDcomp = LoadLibraryW(L"dcomp.dll");
+		if (hDcomp == NULL)
+			return false;
+		const bool bHasCreate = GetProcAddress(hDcomp, "DCompositionCreateDevice") != NULL;
+		FreeLibrary(hDcomp);
+		HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
+		if (hDxgi == NULL)
+			return false;
+		const bool bHasFactory1 = GetProcAddress(hDxgi, "CreateDXGIFactory1") != NULL;
+		FreeLibrary(hDxgi);
+		return bHasCreate && bHasFactory1;
+	}();
+	return bSupported;
+}
+
 bool ImwPlatformWindowDX11::CreateSwapChain()
 {
 	HWND hWnd = (HWND)m_pWindow->GetHandle();
@@ -408,7 +432,10 @@ bool ImwPlatformWindowDX11::CreateSwapChain()
 				IDCompositionDevice* pDevice = NULL;
 				IDCompositionTarget* pTarget = NULL;
 				IDCompositionVisual* pVisual = NULL;
-				hr = DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void**)&pDevice);
+				typedef HRESULT (WINAPI *DCompositionCreateDeviceFn)(IUnknown*, REFIID, void**);
+				static HMODULE hDcomp = LoadLibraryW(L"dcomp.dll");
+				DCompositionCreateDeviceFn pCreateDComp = hDcomp ? (DCompositionCreateDeviceFn)GetProcAddress(hDcomp, "DCompositionCreateDevice") : NULL;
+				hr = pCreateDComp ? pCreateDComp(NULL, __uuidof(IDCompositionDevice), (void**)&pDevice) : E_FAIL;
 				if (SUCCEEDED(hr) && pDevice != NULL)
 					hr = pDevice->CreateTargetForHwnd(hWnd, FALSE, &pTarget);
 				if (SUCCEEDED(hr) && pTarget != NULL)

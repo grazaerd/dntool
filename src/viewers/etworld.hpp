@@ -72,6 +72,25 @@ struct EtSectorSize {
     float radius = 0.0f;
 };
 
+struct EtWaterRiver {
+    std::string name;
+    std::int32_t interpolation = 0;
+    float width = 0.0f;
+    std::int32_t alpha_width = 0;
+    std::int32_t alpha_height = 0;
+    float uv_ratio_x = 0.0f;
+    float uv_ratio_y = 0.0f;
+    std::vector<std::array<float, 3>> points;
+    std::vector<std::uint8_t> alpha; // alpha_width * alpha_height
+    std::int32_t border_reduction = 0;
+    std::int32_t gaussian_value = 0;
+    float gaussian_epsilon = 0.0f;
+    std::int32_t min_alpha = 0;
+    std::int32_t max_alpha = 0;
+    float revision_alpha = 1.0f;
+    std::string shader_name;
+};
+
 struct EtWater {
     bool present = false;
     bool enabled = false;
@@ -83,8 +102,16 @@ struct EtWater {
     float uv_ratio_y = 5.0f;
     float water_level = 0.0f;
     std::vector<std::uint8_t> alpha; // alpha_width * alpha_height
+    std::vector<std::uint8_t> extra_maps; // WATE v1 only: 2 * alpha_width * alpha_height flow bytes
+    std::int32_t border_reduction = 0;
+    std::int32_t gaussian_value = 0;
+    float gaussian_epsilon = 0.0f;
+    std::int32_t min_alpha = 0;
+    std::int32_t max_alpha = 0;
+    float revision_alpha = 1.0f;
     std::string shader_name;
     std::int32_t river_count = 0;
+    std::vector<EtWaterRiver> rivers;
 };
 
 struct EtProp {
@@ -195,6 +222,20 @@ struct EtSectorTerrain {
     EtSectorSize sector_size;
 };
 
+// One walkable navigation triangle (vertex positions are sector-local around sector center).
+struct EtNavCell {
+    std::array<std::array<float, 3>, 3> vertex{};
+    std::int32_t flag = 0;
+    std::array<std::int32_t, 3> neighbors{-1, -1, -1};
+};
+
+struct EtNavMesh {
+    bool present = false;
+    std::int32_t version = 0; // 0 = legacy (no 0xEFEFEFEF signature), otherwise 10/11/12
+    std::int32_t cell_count = 0;
+    std::vector<EtNavCell> cells;
+};
+
 struct EtSector {
     std::uint32_t x = 0;
     std::uint32_t y = 0;
@@ -213,6 +254,8 @@ struct EtSector {
     EtSoundInfo sound;
     bool has_decal_info = false;
     std::vector<EtDecal> decals;
+    bool has_navmesh = false;
+    EtNavMesh navmesh;
     bool has_trigger_define = false;
     std::vector<EtTriggerDefine> trigger_defines;
     bool has_trigger_info = false;
@@ -259,6 +302,7 @@ bool parse_et_height_attribute(std::span<const std::uint8_t> bytes, EtHeightAttr
                                std::string* error = nullptr);
 bool parse_et_sector_size(std::span<const std::uint8_t> bytes, EtSectorSize& out, std::string* error = nullptr);
 bool parse_et_water(std::span<const std::uint8_t> bytes, EtWater& out, std::string* error = nullptr);
+bool parse_et_navmesh(std::span<const std::uint8_t> bytes, EtNavMesh& out, std::string* error = nullptr);
 bool parse_et_prop_info(std::span<const std::uint8_t> bytes, EtPropInfo& out, std::string* error = nullptr);
 bool parse_et_event_info(std::span<const std::uint8_t> bytes, EtEventInfo& out, std::string* error = nullptr);
 bool parse_et_decal_info(std::span<const std::uint8_t> bytes, std::vector<EtDecal>& out, std::string* error = nullptr);

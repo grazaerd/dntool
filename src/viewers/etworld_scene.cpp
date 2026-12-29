@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
+#include "viewers/dds.hpp"
 #include "viewers/material.hpp"
 #include "viewers/skeleton.hpp"
 
@@ -97,6 +99,84 @@ void add_synthetic_mesh(Msh& msh, const std::string& name, std::vector<float> po
     ++msh.header.numMesh;
 }
 
+// --- Generated RGBA8 DDS for per-pixel water transparency -----------------------------------
+constexpr std::array<std::uint8_t, 3> kWaterTint{56u, 122u, 199u}; // 0.22, 0.48, 0.78
+
+void put_u32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+// `rgba` is tightly packed R,G,B,A rows; DDS stores little-endian 32-bit BGRA words.
+std::vector<std::uint8_t> make_rgba8_dds(std::uint32_t w, std::uint32_t h, const std::vector<std::uint8_t>& rgba) {
+    std::vector<std::uint8_t> out;
+    out.reserve(128u + rgba.size());
+    put_u32(out, DDS_MAGIC);
+    put_u32(out, DDS_HEADER_DW_SIZE);
+    put_u32(out, DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH | DDSD_PIXELFORMAT);
+    put_u32(out, h);
+    put_u32(out, w);
+    put_u32(out, w * 4u); // dwPitchOrLinearSize
+    put_u32(out, 0u);     // dwDepth
+    put_u32(out, 0u);     // dwMipMapCount
+    for (int i = 0; i < 11; ++i) put_u32(out, 0u); // dwReserved1
+    put_u32(out, DDS_PIXELFORMAT_DW_SIZE);
+    put_u32(out, DDPF_RGB | DDPF_ALPHAPIXELS);
+    put_u32(out, 0u); // dwFourCC
+    put_u32(out, 32u);
+    put_u32(out, 0x00FF0000u); // R
+    put_u32(out, 0x0000FF00u); // G
+    put_u32(out, 0x000000FFu); // B
+    put_u32(out, 0xFF000000u); // A
+    put_u32(out, DDSCAPS_TEXTURE);
+    put_u32(out, 0u); // dwCaps2
+    put_u32(out, 0u); // dwCaps3
+    put_u32(out, 0u); // dwCaps4
+    put_u32(out, 0u); // dwReserved2
+    const std::uint64_t pixels = static_cast<std::uint64_t>(w) * h;
+    if (rgba.size() >= pixels * 4u) {
+        for (std::uint64_t i = 0; i < pixels; ++i) {
+            out.push_back(rgba[static_cast<std::size_t>(i) * 4u + 2u]);
+            out.push_back(rgba[static_cast<std::size_t>(i) * 4u + 1u]);
+            out.push_back(rgba[static_cast<std::size_t>(i) * 4u + 0u]);
+            out.push_back(rgba[static_cast<std::size_t>(i) * 4u + 3u]);
+        }
+    }
+    return out;
+}
+
+// Builds a 32-bit RGBA8 DDS whose alpha comes from the Water.ini alpha map (scaled by revisionAlpha).
+// An empty/invalid alpha map yields a 1x1 opaque tinted fallback texture.
+std::vector<std::uint8_t> make_water_alpha_dds(int aw, int ah, const std::vector<std::uint8_t>& alpha,
+                                               float revision_alpha,
+                                               std::array<std::uint8_t, 3> tint = kWaterTint) {
+    std::uint32_t w = 1, h = 1;
+    const std::uint64_t cells = static_cast<std::uint64_t>(aw) * static_cast<std::uint64_t>(ah);
+    if (aw > 0 && ah > 0 && aw <= 2048 && ah <= 2048 && cells <= 4'000'000ull &&
+        (!alpha.empty() || cells == 1)) {
+        w = static_cast<std::uint32_t>(aw);
+        h = static_cast<std::uint32_t>(ah);
+    }
+    const float rev = std::isfinite(revision_alpha) ? std::clamp(revision_alpha, 0.0f, 4.0f) : 1.0f;
+    const std::uint64_t n = static_cast<std::uint64_t>(w) * h;
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(n) * 4u);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const float a = alpha.empty() ? 255.0f
+                                      : static_cast<float>(alpha[static_cast<std::size_t>(i) % alpha.size()]) * rev;
+        rgba[static_cast<std::size_t>(i) * 4u + 0u] = tint[0];
+        rgba[static_cast<std::size_t>(i) * 4u + 1u] = tint[1];
+        rgba[static_cast<std::size_t>(i) * 4u + 2u] = tint[2];
+        rgba[static_cast<std::size_t>(i) * 4u + 3u] = static_cast<std::uint8_t>(std::clamp(a, 0.0f, 255.0f));
+    }
+    return make_rgba8_dds(w, h, rgba);
+}
+
+std::pair<float, float> sector_offset(const EtSector& sec) {
+    const float tile = sec.tile_size > 0.0f ? sec.tile_size : 50.0f;
+    const float tw = static_cast<float>(std::max(0, sec.terrain.width_vertices));
+    const float th = static_cast<float>(std::max(0, sec.terrain.height_vertices));
+    return {sec.center_x - (tw * tile) * 0.5f, sec.center_z - (th * tile) * 0.5f};
+}
+
 void add_water_plane(EtWorldScene& scene, const EtSector& sec, const EtGridInfo& grid, EtWorldSceneStats& st) {
     const float x0 = sec.origin_x;
     const float z0 = sec.origin_z;
@@ -107,14 +187,83 @@ void add_water_plane(EtWorldScene& scene, const EtSector& sec, const EtGridInfo&
     std::vector<float> nrm = {0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0};
     std::vector<float> uv = {0, 0, 0, 1, 1, 1, 1, 0};
     std::vector<std::uint32_t> faces = {0, 1, 2, 0, 2, 3};
+    const std::string key = "__world_water_alpha_" + std::to_string(sec.x) + "_" + std::to_string(sec.y) + ".dds";
+    scene.textures.emplace(key, make_water_alpha_dds(sec.water.alpha_width, sec.water.alpha_height, sec.water.alpha,
+                                                     sec.water.revision_alpha));
+    ++st.water_alpha_textures;
     add_synthetic_mesh(scene.msh, "water", std::move(pos), std::move(nrm), std::move(uv), std::move(faces));
-    add_synthetic_material(scene.skn, "water", "Flat.fx", {0.22f, 0.48f, 0.78f, 0.45f}, {0.22f, 0.48f, 0.78f, 0.45f},
-                           true, 0.45f);
+    // Flat.fx: rgb = texel.rgb * ambient.rgb, alpha = ambient.a * texel.a (client kMeshPS parity).
+    add_synthetic_material(scene.skn, "water", "Flat.fx", {1.0f, 1.0f, 1.0f, 0.75f}, {1.0f, 1.0f, 1.0f, 0.75f},
+                           true, 0.75f, key);
     update_bounds(st, x0, y, z0);
     update_bounds(st, x1, y, z0);
     update_bounds(st, x0, y, z1);
     update_bounds(st, x1, y, z1);
     ++st.water_planes;
+}
+
+void add_rivers(EtWorldScene& scene, const EtSector& sec, EtWorldSceneStats& st) {
+    if (sec.water.rivers.empty()) return;
+    const auto [off_x, off_z] = sector_offset(sec);
+    constexpr std::array<std::uint8_t, 3> kRiverTint{70u, 148u, 220u};
+    for (std::size_t ri = 0; ri < sec.water.rivers.size(); ++ri) {
+        const EtWaterRiver& rv = sec.water.rivers[ri];
+        if (rv.points.size() < 2 || !std::isfinite(rv.width) || rv.width <= 0.0f) continue;
+        const std::size_t n = std::min<std::size_t>(rv.points.size(), 4000);
+        std::string tex_key;
+        if (rv.alpha_width > 0 && rv.alpha_height > 0 && !rv.alpha.empty()) {
+            tex_key = "__world_river_alpha_" + std::to_string(sec.x) + "_" + std::to_string(sec.y) + "_" +
+                      std::to_string(ri) + ".dds";
+            scene.textures.emplace(tex_key, make_water_alpha_dds(rv.alpha_width, rv.alpha_height, rv.alpha,
+                                                                 rv.revision_alpha, kRiverTint));
+            ++st.water_alpha_textures;
+        }
+        std::vector<float> pos, nrm, uv;
+        std::vector<std::uint32_t> faces;
+        pos.reserve(n * 6);
+        nrm.reserve(n * 6);
+        uv.reserve(n * 4);
+        faces.reserve((n - 1) * 6);
+        for (std::size_t pi = 0; pi < n; ++pi) {
+            const std::array<float, 3>& a = rv.points[std::max<std::size_t>(pi, 1) - 1];
+            const std::array<float, 3>& b = rv.points[std::min(n - 1, pi + 1)];
+            float dx = b[0] - a[0], dz = b[2] - a[2];
+            const float dl = std::sqrt(dx * dx + dz * dz);
+            if (dl > 1e-4f) {
+                dx /= dl;
+                dz /= dl;
+            } else {
+                dx = 1.0f;
+                dz = 0.0f;
+            }
+            // side = normalize(dir) x (0,1,0) = (-dz, 0, dx)
+            const float side_x = -dz, side_z = dx;
+            const float hw = rv.width * 0.5f;
+            const float px = rv.points[pi][0] + off_x;
+            const float py = rv.points[pi][1];
+            const float pz = rv.points[pi][2] + off_z;
+            pos.push_back(px - side_x * hw); pos.push_back(py); pos.push_back(pz - side_z * hw);
+            pos.push_back(px + side_x * hw); pos.push_back(py); pos.push_back(pz + side_z * hw);
+            nrm.insert(nrm.end(), {0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f});
+            const float v = static_cast<float>(pi) / static_cast<float>(n - 1);
+            uv.insert(uv.end(), {0.0f, v, 1.0f, v});
+            if (pi + 1 < n) {
+                const std::uint32_t o = static_cast<std::uint32_t>(pi * 2);
+                faces.insert(faces.end(), {o, o + 2, o + 1, o + 1, o + 2, o + 3});
+            }
+            update_bounds(st, px - side_x * hw, py, pz - side_z * hw);
+            update_bounds(st, px + side_x * hw, py, pz + side_z * hw);
+        }
+        const std::string name = "river_" + std::to_string(sec.x) + "_" + std::to_string(sec.y) + "_" +
+                                 std::to_string(ri);
+        add_synthetic_mesh(scene.msh, name, std::move(pos), std::move(nrm), std::move(uv), std::move(faces));
+        const std::array<float, 4> rgb = tex_key.empty() ? std::array<float, 4>{0.27f, 0.58f, 0.86f, 1.0f}
+                                                         : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+        add_synthetic_material(scene.skn, name, "Flat.fx", rgb, std::array<float, 4>{rgb[0], rgb[1], rgb[2], 0.60f},
+                               true, 0.60f, tex_key);
+        ++st.river_count;
+        st.river_quads += static_cast<int>(n - 1);
+    }
 }
 
 void ensure_texture(const std::string& dds_name, const std::string& exact_path, const std::string& prefer_dir,
@@ -484,6 +633,192 @@ void build_props(const EtWorld& world, const EtWorldSceneOptions& options, EtWor
     }
 }
 
+// --- Optional spatial overlays (event areas, decals, navigation) -----------------------------
+std::array<float, 4> event_area_color(int control_id) {
+    switch (control_id) {
+        case 0: return {0.20f, 0.90f, 0.35f, 0.22f}; // spawn
+        case 1: return {0.25f, 0.60f, 1.00f, 0.22f}; // event / gate
+        case 2: return {0.75f, 0.75f, 0.85f, 0.20f}; // fog
+        case 5: return {0.95f, 0.30f, 0.25f, 0.22f}; // monster
+        default: return {0.95f, 0.75f, 0.20f, 0.20f};
+    }
+}
+
+void build_event_areas(const EtWorld& world, const EtWorldSceneOptions& options, EtWorldScene& scene,
+                       EtWorldSceneStats& st) {
+    if (!options.show_event_areas || options.max_event_areas <= 0) return;
+    struct Group {
+        std::array<float, 4> color{};
+        std::vector<float> pos, nrm, uv;
+        std::vector<std::uint32_t> faces;
+        int areas = 0;
+    };
+    std::map<int, Group> groups;
+    int drawn = 0;
+    bool capped = false;
+    constexpr float d2r = 3.14159265358979323846f / 180.0f;
+    for (const EtSector& sec : world.sectors) {
+        if (capped) break;
+        if (!sec.has_event_info) continue;
+        const auto [off_x, off_z] = sector_offset(sec);
+        for (const EtEventArea& a : sec.event_info.areas) {
+            if (drawn >= options.max_event_areas) {
+                if (st.warnings.size() < 32) st.warnings.push_back("event area overlays limited");
+                capped = true;
+                break;
+            }
+            Group& g = groups[a.control_id];
+            g.color = event_area_color(a.control_id);
+            const float ang = -a.rotate * d2r; // row-vector Y rotation, same convention as props
+            const float c = std::cos(ang), s = std::sin(ang);
+            const float cx = (a.min[0] + a.max[0]) * 0.5f + off_x;
+            const float cz = (a.min[2] + a.max[2]) * 0.5f + off_z;
+            auto rot = [&](float wx, float wz) -> std::pair<float, float> {
+                const float dx = wx - cx, dz = wz - cz;
+                return {cx + dx * c - dz * s, cz + dx * s + dz * c};
+            };
+            const float y0 = std::min(a.min[1], a.max[1]);
+            float y1 = std::max(a.min[1], a.max[1]);
+            if (y1 - y0 < 10.0f) y1 = y0 + 100.0f;
+            const auto [x0, z0] = rot(a.min[0] + off_x, a.min[2] + off_z);
+            const auto [x1, z1] = rot(a.max[0] + off_x, a.min[2] + off_z);
+            const auto [x2, z2] = rot(a.max[0] + off_x, a.max[2] + off_z);
+            const auto [x3, z3] = rot(a.min[0] + off_x, a.max[2] + off_z);
+            const std::uint32_t base = static_cast<std::uint32_t>(g.pos.size() / 3);
+            g.pos.insert(g.pos.end(),
+                         {x0, y0, z0, x1, y0, z1, x2, y0, z2, x3, y0, z3,
+                          x0, y1, z0, x1, y1, z1, x2, y1, z2, x3, y1, z3});
+            for (int i = 0; i < 8; ++i) g.nrm.insert(g.nrm.end(), {0.0f, 1.0f, 0.0f});
+            for (int i = 0; i < 8; ++i) g.uv.insert(g.uv.end(), {0.0f, 0.0f});
+            g.faces.insert(g.faces.end(),
+                           {base + 4, base + 5, base + 6, base + 4, base + 6, base + 7, // top
+                            base + 0, base + 2, base + 1, base + 0, base + 3, base + 2, // bottom
+                            base + 0, base + 1, base + 5, base + 0, base + 5, base + 4, // front
+                            base + 1, base + 2, base + 6, base + 1, base + 6, base + 5, // right
+                            base + 2, base + 3, base + 7, base + 2, base + 7, base + 6, // back
+                            base + 3, base + 0, base + 4, base + 3, base + 4, base + 7}); // left
+            ++g.areas;
+            ++drawn;
+            update_bounds(st, x0, y0, z0);
+            update_bounds(st, x2, y1, z2);
+        }
+    }
+    for (auto& kv : groups) {
+        Group& g = kv.second;
+        const std::string name = "event_area_" + std::to_string(kv.first);
+        add_synthetic_mesh(scene.msh, name, std::move(g.pos), std::move(g.nrm), std::move(g.uv), std::move(g.faces));
+        add_synthetic_material(scene.skn, name, "Flat.fx", g.color, g.color, true, g.color[3]);
+    }
+    st.event_area_overlays = drawn;
+}
+
+float sample_terrain_height(const EtWorld& world, float x, float z) {
+    for (const EtSector& sec : world.sectors) {
+        const EtSectorTerrain& t = sec.terrain;
+        if (!t.has_heights || t.width_vertices < 2 || t.height_vertices < 2 || sec.tile_size <= 0.0f) continue;
+        const float w = static_cast<float>(t.width_vertices - 1) * sec.tile_size;
+        const float h = static_cast<float>(t.height_vertices - 1) * sec.tile_size;
+        if (x < sec.origin_x || x > sec.origin_x + w || z < sec.origin_z || z > sec.origin_z + h) continue;
+        const int gx = std::clamp(static_cast<int>((x - sec.origin_x) / sec.tile_size), 0, t.width_vertices - 1);
+        const int gy = std::clamp(static_cast<int>((z - sec.origin_z) / sec.tile_size), 0, t.height_vertices - 1);
+        return t.heights[static_cast<std::size_t>(gy) * t.width_vertices + gx] * t.height_multiply;
+    }
+    return 0.0f;
+}
+
+void build_decals(const EtWorld& world, const EtWorldSceneOptions& options, const EtWorldReadFn& read_path,
+                  const EtWorldResolveFn& resolve_asset, EtWorldScene& scene, EtWorldSceneStats& st) {
+    if (!options.show_decals || options.max_decals <= 0) return;
+    std::unordered_map<std::string, bool> seen_textures;
+    const std::string decal_dir = world.world_folder + "\\Resource\\Decal";
+    int drawn = 0;
+    bool capped = false;
+    constexpr float d2r = 3.14159265358979323846f / 180.0f;
+    for (const EtSector& sec : world.sectors) {
+        if (capped) break;
+        if (!sec.has_decal_info) continue;
+        for (const EtDecal& d : sec.decals) {
+            if (drawn >= options.max_decals) {
+                if (st.warnings.size() < 32) st.warnings.push_back("decal overlays limited");
+                capped = true;
+                break;
+            }
+            const std::string dds = trim_nul_space(d.texture);
+            std::string tex_key;
+            if (!dds.empty()) {
+                tex_key = lower_ascii(dds);
+                ensure_texture(dds, "", decal_dir, read_path, resolve_asset, scene, st, seen_textures);
+                if (scene.textures.find(tex_key) == scene.textures.end()) tex_key.clear();
+            }
+            const float radius = std::isfinite(d.radius) && d.radius > 0.0f ? std::min(d.radius, 20000.0f) : 100.0f;
+            const float a = -d.rotate * d2r;
+            const float c = std::cos(a), s = std::sin(a);
+            const float y = sample_terrain_height(world, d.pos[0], d.pos[1]) + 5.0f;
+            auto rot = [&](float dx, float dz) -> std::pair<float, float> {
+                return {d.pos[0] + dx * c - dz * s, d.pos[1] + dx * s + dz * c};
+            };
+            const auto [x0, z0] = rot(-radius, -radius);
+            const auto [x1, z1] = rot(radius, -radius);
+            const auto [x2, z2] = rot(radius, radius);
+            const auto [x3, z3] = rot(-radius, radius);
+            std::vector<float> pos = {x0, y, z0, x0, y, z1, x1, y, z1, x1, y, z0};
+            std::vector<float> nrm = {0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0};
+            std::vector<float> uv = {0, 0, 0, 1, 1, 1, 1, 0};
+            std::vector<std::uint32_t> faces = {0, 1, 2, 0, 2, 3};
+            const std::string name = "decal_" + std::to_string(drawn);
+            add_synthetic_mesh(scene.msh, name, std::move(pos), std::move(nrm), std::move(uv), std::move(faces));
+            const float alpha = std::isfinite(d.alpha) ? std::clamp(d.alpha, 0.0f, 1.0f) : 1.0f;
+            const std::array<float, 4> col{d.color[0], d.color[1], d.color[2], alpha};
+            const std::array<float, 4> rgb = tex_key.empty() ? col : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+            add_synthetic_material(scene.skn, name, "Flat.fx", rgb, std::array<float, 4>{rgb[0], rgb[1], rgb[2], alpha},
+                                   true, alpha, tex_key);
+            ++drawn;
+            update_bounds(st, x0, y, z0);
+            update_bounds(st, x2, y, z2);
+        }
+    }
+    st.decal_overlays = drawn;
+}
+
+void build_navmesh(const EtWorld& world, const EtWorldSceneOptions& options, EtWorldScene& scene,
+                   EtWorldSceneStats& st) {
+    if (!options.show_navmesh) return;
+    constexpr int kChunkCells = 20000; // 3 verts/cell and 3 uint16 indices/cell stay within 65535
+    constexpr std::array<float, 4> col{0.15f, 0.85f, 0.95f, 0.18f};
+    std::vector<float> pos, nrm, uv;
+    std::vector<std::uint32_t> faces;
+    int cells = 0;
+    int chunk = 0;
+    const auto flush = [&]() {
+        if (faces.empty()) return;
+        const std::string name = "navmesh_" + std::to_string(chunk++);
+        add_synthetic_mesh(scene.msh, name, std::move(pos), std::move(nrm), std::move(uv), std::move(faces));
+        add_synthetic_material(scene.skn, name, "Flat.fx", col, col, true, col[3]);
+        pos.clear(); nrm.clear(); uv.clear(); faces.clear();
+    };
+    for (const EtSector& sec : world.sectors) {
+        if (!sec.has_navmesh) continue;
+        for (const EtNavCell& c : sec.navmesh.cells) {
+            if (cells % kChunkCells == 0 && cells > 0) flush();
+            const std::uint32_t base = static_cast<std::uint32_t>(pos.size() / 3);
+            for (int v = 0; v < 3; ++v) {
+                const float wx = c.vertex[v][0] + sec.center_x;
+                const float wy = c.vertex[v][1];
+                const float wz = c.vertex[v][2] + sec.center_z;
+                pos.push_back(wx); pos.push_back(wy); pos.push_back(wz);
+                nrm.insert(nrm.end(), {0.0f, 1.0f, 0.0f});
+                uv.insert(uv.end(), {0.0f, 0.0f});
+                update_bounds(st, wx, wy, wz);
+            }
+            faces.insert(faces.end(), {base, base + 1, base + 2});
+            ++cells;
+            ++st.navmesh_triangles;
+        }
+    }
+    flush();
+    st.navmesh_cells = cells;
+}
+
 } // namespace
 
 bool build_etworld_scene(const EtWorld& world, const EtWorldSceneOptions& options, const EtWorldReadFn& read_path,
@@ -496,12 +831,15 @@ bool build_etworld_scene(const EtWorld& world, const EtWorldSceneOptions& option
     if (options.terrain) build_terrain(world, out, out.stats, read_path, resolve_asset);
     if (options.water) {
         for (const EtSector& sec : world.sectors) {
-            if (sec.water.present && sec.water.enabled) {
-                add_water_plane(out, sec, world.grid, out.stats);
-            }
+            if (!sec.water.present) continue;
+            if (sec.water.enabled) add_water_plane(out, sec, world.grid, out.stats);
+            if (options.show_rivers) add_rivers(out, sec, out.stats);
         }
     }
     if (options.props) build_props(world, options, out, out.stats, read_path, resolve_asset);
+    build_event_areas(world, options, out, out.stats);
+    build_decals(world, options, read_path, resolve_asset, out, out.stats);
+    build_navmesh(world, options, out, out.stats);
     return true;
 }
 

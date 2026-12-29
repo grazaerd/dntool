@@ -296,7 +296,96 @@ void testSynthetic() {
         water = EtWater{};
         check(parse_et_water(w1, water, &err));
         check(water.new_format && water.enabled && water.alpha.size() == 4);
+        check(water.extra_maps.size() == 8);
         check(!parse_et_water(makeBytes({1, 2, 3}), water, &err));
+    }
+    // WATE v1 with a full river record (points, alpha map, revision alpha, shader, custom params).
+    {
+        std::vector<std::uint8_t> w;
+        w.insert(w.end(), {'W', 'A', 'T', 'E'});
+        appendI32(w, 1);
+        w.push_back(1); // enable
+        appendI32(w, 2); appendI32(w, 2);
+        appendF32(w, 200.0f); appendF32(w, 5.0f); appendF32(w, 5.0f); appendF32(w, -15.0f);
+        w.insert(w.end(), 4, 200); // main alpha 2x2
+        w.insert(w.end(), 8, 128); // WATE v1 flow maps (2 * 2 * 2)
+        appendI32(w, 10); appendI32(w, 5); appendF32(w, 3.0f);
+        appendI32(w, 0); appendI32(w, 200); appendF32(w, 1.1f);
+        appendStr(w, "water.fx");
+        appendI32(w, 0); // custom params
+        appendI32(w, 1); // river count
+        appendStr(w, "River - #000");
+        appendI32(w, 1); // interpolation
+        appendF32(w, 1500.0f);
+        appendI32(w, 2); appendI32(w, 2); // river alpha 2x2
+        appendF32(w, 25.0f); appendF32(w, 25.0f);
+        appendI32(w, 2); // points
+        appendF32(w, 10.0f); appendF32(w, -5.0f); appendF32(w, 20.0f);
+        appendF32(w, 30.0f); appendF32(w, -6.0f); appendF32(w, 40.0f);
+        w.insert(w.end(), 4, 100); // river alpha bytes
+        appendI32(w, 10); appendI32(w, 5); appendF32(w, 3.0f);
+        appendI32(w, 0); appendI32(w, 200); appendF32(w, 0.75f);
+        appendStr(w, "water.fx");
+        appendI32(w, 0); // river custom params
+        EtWater water;
+        std::string err;
+        check(parse_et_water(w, water, &err));
+        check(water.revision_alpha == 1.1f && water.river_count == 1 && water.rivers.size() == 1);
+        if (water.rivers.size() == 1) {
+            const EtWaterRiver& rv = water.rivers[0];
+            check(rv.name == "River - #000" && rv.interpolation == 1 && rv.width == 1500.0f);
+            check(rv.alpha_width == 2 && rv.alpha_height == 2 && rv.alpha.size() == 4 && rv.alpha[0] == 100);
+            check(rv.points.size() == 2 && rv.points[0][0] == 10.0f && rv.points[0][1] == -5.0f &&
+                  rv.points[1][2] == 40.0f);
+            check(rv.revision_alpha == 0.75f && rv.shader_name == "water.fx");
+        }
+        check(!parse_et_water(std::span<const std::uint8_t>(w.data(), w.size() - 1), water, &err));
+    }
+    // Navigation.ini v11 (0xEFEFEFEF + version + count) and legacy (count only).
+    {
+        std::vector<std::uint8_t> nb;
+        appendI32(nb, static_cast<std::int32_t>(0xEFEFEFEFu));
+        appendI32(nb, 11);
+        appendI32(nb, 2);
+        std::array<std::array<float, 3>, 3> v0{{{1, 2, 3}, {4, 5, 6}, {7, 8, 9}}};
+        auto header_bytes = [](const std::array<std::array<float, 3>, 3>& v, std::int32_t flag) {
+            std::vector<std::uint8_t> b;
+            for (int k = 0; k < 3; ++k) {
+                appendF32(b, v[k][0]); appendF32(b, v[k][1]); appendF32(b, v[k][2]);
+            }
+            appendI32(b, flag);
+            appendI32(b, 0); // v10
+            appendI32(b, 0); appendI32(b, 8); appendI32(b, 2); // v11
+            return b;
+        };
+        auto c0h = header_bytes(v0, 0), c1h = header_bytes(v0, 1);
+        nb.insert(nb.end(), c0h.begin(), c0h.end());
+        nb.insert(nb.end(), c1h.begin(), c1h.end());
+        appendI32(nb, 13); appendI32(nb, -1); appendI32(nb, -1);
+        appendI32(nb, -1); appendI32(nb, 0);  appendI32(nb, -1);
+        EtNavMesh nm;
+        std::string err;
+        check(parse_et_navmesh(nb, nm, &err));
+        check(nm.present && nm.version == 11 && nm.cell_count == 2 && nm.cells.size() == 2);
+        if (nm.cells.size() == 2) {
+            check(nm.cells[0].vertex[1][2] == 6.0f && nm.cells[0].neighbors[0] == 13 && nm.cells[0].neighbors[1] == -1);
+            check(nm.cells[1].flag == 1 && nm.cells[1].neighbors[1] == 0);
+        }
+        check(!parse_et_navmesh(std::span<const std::uint8_t>(nb.data(), nb.size() - 1), nm, &err));
+        std::vector<std::uint8_t> legacy;
+        appendI32(legacy, 1); // count only (version 0)
+        for (int k = 0; k < 3; ++k) { appendF32(legacy, float(k)); appendF32(legacy, 0); appendF32(legacy, 0); }
+        appendI32(legacy, 2); // flag
+        appendI32(legacy, -1); appendI32(legacy, -1); appendI32(legacy, -1); // neighbors
+        check(parse_et_navmesh(legacy, nm, &err));
+        check(nm.version == 0 && nm.cell_count == 1 && nm.cells.size() == 1 && nm.cells[0].flag == 2);
+        // Empty v12 navigation.ini (12 bytes) must not divide by zero.
+        std::vector<std::uint8_t> empty_v12;
+        appendI32(empty_v12, static_cast<std::int32_t>(0xEFEFEFEFu));
+        appendI32(empty_v12, 12);
+        appendI32(empty_v12, 0);
+        check(parse_et_navmesh(empty_v12, nm, &err));
+        check(nm.version == 12 && nm.cells.empty());
     }
     // PropInfo PROP v3: one record with tables.
     {
@@ -449,6 +538,255 @@ void testGrid(const Corpus& c, const GridExpect& ex) {
         for (const std::string& w : world.warnings) std::printf("    %s\n", w.c_str());
     }
     check(world.warnings.empty());
+}
+
+std::uint32_t u32le(const std::vector<std::uint8_t>& b, std::size_t off) {
+    return static_cast<std::uint32_t>(b[off]) | (static_cast<std::uint32_t>(b[off + 1]) << 8) |
+           (static_cast<std::uint32_t>(b[off + 2]) << 16) | (static_cast<std::uint32_t>(b[off + 3]) << 24);
+}
+
+const SknParameter* find_param(const SknEntry& e, const char* name) {
+    const std::string want = lowerAscii(name);
+    for (const SknParameter& p : e.parameters) {
+        if (lowerAscii(p.name) == want) return &p;
+    }
+    return nullptr;
+}
+
+void testWaterAndOverlays(const Corpus& c) {
+    const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+    const EtWorldReadFn read_fn = [&](const std::string& p) { return c.read(p); };
+    const EtWorldResolveFn resolve_fn = [&](const std::string& n, const std::string& prefer) {
+        return c.resolve(n, prefer);
+    };
+    // Full corpus: all Water.ini and Navigation.ini files parse strictly.
+    std::size_t water_ok = 0, water_bad = 0, water_rivers = 0, nav_ok = 0, nav_bad = 0, nav_cells = 0;
+    for (const auto& kv : c.refs) {
+        const std::string& k = kv.first;
+        const std::string ws = "\\water.ini", ns = "\\navigation.ini";
+        if (k.size() > ws.size() && k.compare(k.size() - ws.size(), ws.size(), ws) == 0) {
+            EtWater w;
+            std::string err;
+            if (parse_et_water(c.read(k), w, &err)) {
+                ++water_ok;
+                water_rivers += w.rivers.size();
+            } else {
+                ++water_bad;
+            }
+        } else if (k.size() > ns.size() && k.compare(k.size() - ns.size(), ns.size(), ns) == 0) {
+            const std::vector<std::uint8_t> bytes = c.read(k);
+            if (bytes.empty()) continue; // zero-length tombstone
+            EtNavMesh nm;
+            std::string err;
+            if (parse_et_navmesh(bytes, nm, &err)) {
+                ++nav_ok;
+                nav_cells += nm.cells.size();
+            } else {
+                ++nav_bad;
+            }
+        }
+    }
+    std::printf("Water.ini parsed: %zu ok, %zu bad, %zu rivers | Navigation.ini: %zu ok, %zu bad, %zu cells\n",
+                water_ok, water_bad, water_rivers, nav_ok, nav_bad, nav_cells);
+    check(water_ok == 959 && water_bad == 0 && water_rivers == 74);
+    check(nav_ok == 1059 && nav_bad == 0 && nav_cells == 663840);
+
+    // WATE v1 rivers (138_1a: 2 rivers, 4 + 2 points) and legacy river (105_1a).
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "138_1a", provider, w, &err));
+        if (!w.sectors.empty()) {
+            const EtWater& wt = w.sectors[0].water;
+            check(wt.new_format && wt.river_count == 2 && wt.rivers.size() == 2);
+            check(wt.extra_maps.size() == static_cast<std::size_t>(wt.alpha_width) * wt.alpha_height * 2u);
+            if (wt.rivers.size() == 2) {
+                check(wt.rivers[0].points.size() == 4 && wt.rivers[0].width == 3000.0f);
+                check(wt.rivers[1].points.size() == 2 && wt.rivers[1].revision_alpha == 0.700f);
+                check(!wt.rivers[0].name.empty() && wt.rivers[0].alpha.size() == 256u * 256u);
+            }
+            EtWorldSceneOptions o;
+            o.terrain = false; o.props = false; o.water = true;
+            EtWorldScene sc;
+            check(build_etworld_scene(w, o, read_fn, resolve_fn, sc, &err));
+            check(sc.stats.water_planes == 0); // water disabled, rivers still built
+            check(sc.stats.river_count == 2 && sc.stats.river_quads == 4);
+            check(sc.stats.water_alpha_textures == 2 && sc.msh.meshes.size() == 2 && sc.skn.entries.size() == 2);
+            check(sc.textures.count("__world_river_alpha_0_0_0.dds") == 1);
+            check(sc.textures.count("__world_river_alpha_0_0_1.dds") == 1);
+            // Check river vertex transform includes prop vOffset and point Y.
+            const auto [off_x, off_z] = std::make_pair(
+                w.sectors[0].center_x - (w.sectors[0].terrain.width_vertices * w.sectors[0].tile_size) * 0.5f,
+                w.sectors[0].center_z - (w.sectors[0].terrain.height_vertices * w.sectors[0].tile_size) * 0.5f);
+            if (!sc.msh.meshes.empty()) {
+                const Mesh& m = sc.msh.meshes[0];
+                const float* p0 = m.data.vertexData.data();
+                const float* p1 = p0 + 3;
+                const float mx = (p0[0] + p1[0]) * 0.5f;
+                const float mz = (p0[2] + p1[2]) * 0.5f;
+                check(std::fabs(mx - (wt.rivers[0].points[0][0] + off_x)) < 0.1f);
+                check(std::fabs(mz - (wt.rivers[0].points[0][2] + off_z)) < 0.1f);
+                check(std::fabs(p0[1] - wt.rivers[0].points[0][1]) < 0.01f);
+                check(std::fabs(p1[0] - p0[0]) > 100.0f || std::fabs(p1[2] - p0[2]) > 100.0f);
+            }
+        }
+        EtWorld w105;
+        check(load_etworld_grid("mapdata", "105_1a", provider, w105, &err));
+        if (!w105.sectors.empty()) {
+            check(!w105.sectors[0].water.new_format && w105.sectors[0].water.extra_maps.empty());
+            check(w105.sectors[0].water.rivers.size() == 1 && w105.sectors[0].water.rivers[0].points.size() == 2);
+            EtWorldSceneOptions o;
+            o.terrain = false; o.props = false; o.water = true;
+            EtWorldScene sc;
+            check(build_etworld_scene(w105, o, read_fn, resolve_fn, sc, &err));
+            check(sc.stats.water_planes == 0 && sc.stats.river_count == 1 && sc.stats.river_quads == 1);
+        }
+    }
+    // Water alpha DDS generation on 100_1a (enabled plane, 512x512 alpha map).
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "100_1a", provider, w, &err));
+        EtWorldSceneOptions o;
+        o.terrain = false; o.props = false; o.water = true;
+        EtWorldScene sc;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, sc, &err));
+        check(sc.stats.water_planes == 1 && sc.stats.river_count == 0);
+        check(sc.stats.water_alpha_textures == 1 && sc.msh.meshes.size() == 1 && sc.skn.entries.size() == 1);
+        const std::string key = "__world_water_alpha_0_0.dds";
+        const auto it = sc.textures.find(key);
+        check(it != sc.textures.end());
+        if (it != sc.textures.end()) {
+            const std::vector<std::uint8_t>& dds = it->second;
+            check(dds.size() == 128u + 512u * 512u * 4u);
+            check(u32le(dds, 0) == 0x20534444u && u32le(dds, 4) == 124u);
+            check(u32le(dds, 8) == 0x100Fu); // CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT
+            check(u32le(dds, 12) == 512u && u32le(dds, 16) == 512u && u32le(dds, 20) == 512u * 4u);
+            check(u32le(dds, 76) == 32u && u32le(dds, 80) == 0x41u); // PF size, RGB|ALPHAPIXELS
+            check(u32le(dds, 88) == 32u);
+            check(u32le(dds, 92) == 0x00FF0000u && u32le(dds, 96) == 0x0000FF00u &&
+                  u32le(dds, 100) == 0x000000FFu && u32le(dds, 104) == 0xFF000000u);
+            check(u32le(dds, 108) == 0x1000u); // DDSCAPS_TEXTURE
+            const EtWater& wt = w.sectors[0].water;
+            const float rev = wt.revision_alpha;
+            bool alpha_ok = true, rgb_ok = true;
+            for (std::size_t i = 0; i < 4096; ++i) {
+                const std::size_t off = 128u + i * 4u;
+                const float want = std::clamp(static_cast<float>(wt.alpha[i]) * rev, 0.0f, 255.0f);
+                if (std::fabs(static_cast<float>(dds[off + 3]) - want) > 2.0f) alpha_ok = false;
+                // Stored as BGRA words: byte0=B, byte1=G, byte2=R, byte3=A.
+                if (dds[off + 2] != 56 || dds[off + 1] != 122 || dds[off + 0] != 199) rgb_ok = false;
+            }
+            check(alpha_ok && rgb_ok);
+        }
+        check(!sc.skn.entries.empty());
+        if (!sc.skn.entries.empty()) {
+            const SknEntry& e = sc.skn.entries[0];
+            check(e.fxFileName == "Flat.fx" && e.unknownB[0] == 1);
+            const SknParameter* tex = find_param(e, "g_DiffuseTex");
+            const SknParameter* amb = find_param(e, "g_MaterialAmbient");
+            check(tex && tex->type == SknParamType::String && tex->stringVal == key);
+            check(amb && amb->type == SknParamType::Vec4 && std::fabs(amb->vec4[3] - 0.75f) < 1e-4f);
+        }
+        // Empty alpha map falls back to a valid 1x1 opaque RGBA8 DDS.
+        EtWorld wEmpty = w;
+        wEmpty.sectors[0].water.alpha.clear();
+        wEmpty.sectors[0].water.alpha_width = wEmpty.sectors[0].water.alpha_height = 0;
+        EtWorldScene scEmpty;
+        check(build_etworld_scene(wEmpty, o, read_fn, resolve_fn, scEmpty, &err));
+        const auto itE = scEmpty.textures.find(key);
+        check(itE != scEmpty.textures.end() && itE->second.size() == 132u);
+        if (itE != scEmpty.textures.end()) {
+            check(u32le(itE->second, 12) == 1u && u32le(itE->second, 16) == 1u && itE->second[131] == 255);
+        }
+    }
+    // Event area overlays (103_1a EVENT v1) + cap + default off.
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "103_1a", provider, w, &err));
+        check(!w.sectors.empty() && w.sectors[0].has_event_info);
+        const std::size_t area_count = w.sectors[0].event_info.areas.size();
+        EtWorldSceneOptions off;
+        off.terrain = false; off.props = false; off.water = false;
+        EtWorldScene scOff;
+        check(build_etworld_scene(w, off, read_fn, resolve_fn, scOff, &err));
+        check(scOff.stats.event_area_overlays == 0 && scOff.msh.meshes.empty());
+        EtWorldSceneOptions on = off;
+        on.show_event_areas = true;
+        EtWorldScene scOn;
+        check(build_etworld_scene(w, on, read_fn, resolve_fn, scOn, &err));
+        check(scOn.stats.event_area_overlays == static_cast<int>(area_count));
+        check(scOn.msh.meshes.size() == scOn.skn.entries.size() && !scOn.msh.meshes.empty());
+        bool all_blend = true;
+        for (const SknEntry& e : scOn.skn.entries) {
+            if (e.fxFileName != "Flat.fx" || e.unknownB[0] == 0) all_blend = false;
+        }
+        check(all_blend);
+        check(scOn.stats.has_bounds);
+        // Cap respected on a larger sector.
+        EtWorld wBig;
+        check(load_etworld_grid("mapdata", "frozen_nightmare", provider, wBig, &err));
+        on.max_event_areas = 10;
+        EtWorldScene scCap;
+        check(build_etworld_scene(wBig, on, read_fn, resolve_fn, scCap, &err));
+        check(scCap.stats.event_area_overlays == 10);
+        check(!scCap.stats.warnings.empty());
+    }
+    // Decal overlays (107_1a: 1 decal with DefaultLayerTexture.dds).
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "107_1a", provider, w, &err));
+        check(!w.sectors.empty() && w.sectors[0].has_decal_info && w.sectors[0].decals.size() == 1);
+        EtWorldSceneOptions o;
+        o.terrain = false; o.props = false; o.water = false;
+        EtWorldScene scOff;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOff, &err));
+        check(scOff.stats.decal_overlays == 0);
+        o.show_decals = true;
+        EtWorldScene scOn;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOn, &err));
+        check(scOn.stats.decal_overlays == 1 && scOn.msh.meshes.size() == 1 && scOn.skn.entries.size() == 1);
+        check(scOn.skn.entries[0].unknownB[0] == 1);
+        check(std::fabs(scOn.skn.entries[0].unknownA - 0.5f) < 1e-4f);
+        check(scOn.stats.has_bounds);
+    }
+    // Navigation overlay on 1-1a (71 cells, v11).
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "1-1a", provider, w, &err));
+        check(!w.sectors.empty() && w.sectors[0].has_navmesh);
+        check(w.sectors[0].navmesh.version == 11 && w.sectors[0].navmesh.cell_count == 71 &&
+              w.sectors[0].navmesh.cells.size() == 71);
+        EtWorldSceneOptions o;
+        o.terrain = false; o.props = false; o.water = false;
+        EtWorldScene scOff;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOff, &err));
+        check(scOff.stats.navmesh_cells == 0 && scOff.stats.navmesh_triangles == 0);
+        o.show_navmesh = true;
+        EtWorldScene scOn;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOn, &err));
+        check(scOn.stats.navmesh_cells == 71 && scOn.stats.navmesh_triangles == 71);
+        check(scOn.msh.meshes.size() == 1 && scOn.skn.entries.size() == 1);
+        check(scOn.msh.meshes[0].data.vertexData.size() == 71u * 9u);
+        check(scOn.msh.meshes[0].data.faceIndex.size() == 71u * 3u);
+        check(scOn.skn.entries[0].unknownB[0] == 1);
+        // World XZ = vertex.xz + sector center (0 for 1-1a).
+        const EtNavCell& c0 = w.sectors[0].navmesh.cells[0];
+        const float* v0 = scOn.msh.meshes[0].data.vertexData.data();
+        check(std::fabs(v0[0] - (c0.vertex[0][0] + w.sectors[0].center_x)) < 1e-4f &&
+              std::fabs(v0[1] - c0.vertex[0][1]) < 1e-4f &&
+              std::fabs(v0[2] - (c0.vertex[0][2] + w.sectors[0].center_z)) < 1e-4f);
+        // All overlays enabled together: 1:1 mesh/material pairing.
+        o.show_event_areas = true;
+        o.show_decals = true;
+        EtWorldScene scAll;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scAll, &err));
+        check(scAll.msh.meshes.size() == scAll.skn.entries.size());
+        check(scAll.stats.event_area_overlays > 0 && scAll.stats.navmesh_cells == 71);
+    }
 }
 
 void testCorpus(const fs::path& pak_dir) {
@@ -639,6 +977,8 @@ void testCorpus(const fs::path& pak_dir) {
         check(water_scene.msh.meshes.size() == 1 && water_scene.skn.entries.size() == 1);
         check(water_scene.stats.has_bounds);
     }
+
+    testWaterAndOverlays(c);
 }
 
 } // namespace

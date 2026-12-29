@@ -429,13 +429,13 @@ bool parse_et_water(std::span<const std::uint8_t> bytes, EtWater& out, std::stri
     if (cells > 8'000'000ull) return fail(error, "Water.ini alpha table too large");
     if (!r.raw_bytes(out.alpha, static_cast<std::size_t>(cells))) return fail(error, "Water.ini alpha: " + r.error);
     if (out.new_format) {
-        // "WATE" v1 carries two extra W*H byte maps after the alpha map (depth/foam defaults).
-        if (!r.skip(static_cast<std::size_t>(cells) * 2u)) return fail(error, "Water.ini extra maps: " + r.error);
+        // "WATE" v1 carries two extra W*H byte maps after the alpha map (flow direction: (b-128)/128).
+        if (!r.raw_bytes(out.extra_maps, static_cast<std::size_t>(cells) * 2u)) {
+            return fail(error, "Water.ini extra maps: " + r.error);
+        }
     }
-    std::int32_t border_reduction = 0, gaussian_value = 0, min_alpha = 0, max_alpha = 0;
-    float gaussian_epsilon = 0.0f, revision_alpha = 0.0f;
-    if (!r.i32(border_reduction) || !r.i32(gaussian_value) || !r.f32(gaussian_epsilon) || !r.i32(min_alpha) ||
-        !r.i32(max_alpha) || !r.f32(revision_alpha) || !r.str(out.shader_name)) {
+    if (!r.i32(out.border_reduction) || !r.i32(out.gaussian_value) || !r.f32(out.gaussian_epsilon) ||
+        !r.i32(out.min_alpha) || !r.i32(out.max_alpha) || !r.f32(out.revision_alpha) || !r.str(out.shader_name)) {
         return fail(error, "Water.ini tail: " + r.error);
     }
     std::int32_t custom_count = 0;
@@ -444,30 +444,101 @@ bool parse_et_water(std::span<const std::uint8_t> bytes, EtWater& out, std::stri
     if (!parse_custom_params(r, custom_count, err)) return fail(error, "Water.ini: " + err);
     if (!r.i32(out.river_count)) return fail(error, "Water.ini river count: " + r.error);
     if (out.river_count < 0 || out.river_count > 10000) return fail(error, "Water.ini invalid river count");
+    out.rivers.reserve(static_cast<std::size_t>(out.river_count));
     for (std::int32_t i = 0; i < out.river_count; ++i) {
-        std::string river_name, shader;
-        std::int32_t interp = 0, aw = 0, ah = 0, points = 0;
-        float width = 0.0f, uv[2]{}, ga = 0.0f;
-        std::int32_t br = 0, gv = 0, mina = 0, maxa = 0, cpc = 0;
-        if (!r.str(river_name) || !r.i32(interp) || !r.f32(width) || !r.i32(aw) || !r.i32(ah) ||
-            !r.f32(uv[0]) || !r.f32(uv[1]) || !r.i32(points)) {
+        EtWaterRiver rv;
+        std::int32_t points = 0, cpc = 0;
+        if (!r.str(rv.name) || !r.i32(rv.interpolation) || !r.f32(rv.width) || !r.i32(rv.alpha_width) ||
+            !r.i32(rv.alpha_height) || !r.f32(rv.uv_ratio_x) || !r.f32(rv.uv_ratio_y) || !r.i32(points)) {
             return fail(error, "Water.ini river header: " + r.error);
         }
-        if (aw < 0 || ah < 0 || points < 0 || points > 1'000'000 ||
-            static_cast<std::uint64_t>(aw) * static_cast<std::uint64_t>(ah) > 8'000'000ull) {
+        if (rv.alpha_width < 0 || rv.alpha_height < 0 || points < 0 || points > 1'000'000 ||
+            static_cast<std::uint64_t>(rv.alpha_width) * static_cast<std::uint64_t>(rv.alpha_height) > 8'000'000ull) {
             return fail(error, "Water.ini invalid river dimensions");
         }
-        if (!r.skip(static_cast<std::size_t>(points) * 12u) ||
-            !r.skip(static_cast<std::size_t>(aw) * static_cast<std::size_t>(ah))) {
-            return fail(error, "Water.ini river points/alpha: " + r.error);
+        rv.points.resize(static_cast<std::size_t>(points));
+        for (std::size_t pi = 0; pi < rv.points.size(); ++pi) {
+            if (!r.f32(rv.points[pi][0]) || !r.f32(rv.points[pi][1]) || !r.f32(rv.points[pi][2])) {
+                return fail(error, "Water.ini river points: " + r.error);
+            }
         }
-        if (!r.i32(br) || !r.i32(gv) || !r.f32(ga) || !r.i32(mina) || !r.i32(maxa) || !r.f32(ga) ||
-            !r.str(shader) || !r.i32(cpc)) {
+        if (!r.raw_bytes(rv.alpha,
+                         static_cast<std::size_t>(rv.alpha_width) * static_cast<std::size_t>(rv.alpha_height))) {
+            return fail(error, "Water.ini river alpha: " + r.error);
+        }
+        if (!r.i32(rv.border_reduction) || !r.i32(rv.gaussian_value) || !r.f32(rv.gaussian_epsilon) ||
+            !r.i32(rv.min_alpha) || !r.i32(rv.max_alpha) || !r.f32(rv.revision_alpha) || !r.str(rv.shader_name) ||
+            !r.i32(cpc)) {
             return fail(error, "Water.ini river tail: " + r.error);
         }
         if (!parse_custom_params(r, cpc, err)) return fail(error, "Water.ini river: " + err);
+        out.rivers.push_back(std::move(rv));
     }
     if (r.remaining() != 0) return fail(error, "Water.ini has trailing bytes");
+    return true;
+}
+
+// Navigation.ini: 0xEFEFEFEF + int32 version + int32 cellCount, then per cell 3x3 float vertices,
+// int32 flag, (v10) int32, (v11) 3 int32, (v12) int32, then 3 int32 neighbor indices per cell.
+// Legacy files start directly with cellCount (version 0, no v10/v11/v12 fields).
+bool parse_et_navmesh(std::span<const std::uint8_t> bytes, EtNavMesh& out, std::string* error) {
+    out = EtNavMesh{};
+    out.present = true;
+    Reader r(bytes);
+    std::int32_t sig = 0;
+    std::int32_t count = 0;
+    if (!r.i32(sig)) return fail(error, "Navigation.ini header: " + r.error);
+    if (sig == static_cast<std::int32_t>(0xEFEFEFEFu)) {
+        if (!r.i32(out.version) || !r.i32(count)) return fail(error, "Navigation.ini header: " + r.error);
+        if (out.version < 0 || out.version > 100) return fail(error, "invalid Navigation.ini version");
+    } else {
+        out.version = 0;
+        count = sig; // legacy header starts directly with cell count
+    }
+    if (count < 0 || count > 200000) return fail(error, "invalid Navigation.ini cell count");
+    const std::size_t n = static_cast<std::size_t>(count);
+    const std::size_t per_cell = 36u + 4u + (out.version >= 10 ? 4u : 0u) +
+                                 (out.version >= 11 ? 12u : 0u) + (out.version >= 12 ? 4u : 0u) + 12u;
+    if (n > 0 && per_cell > r.remaining() / n) return fail(error, "Navigation.ini cell data truncated");
+    out.cells.resize(n);
+    for (std::size_t ci = 0; ci < n; ++ci) {
+        EtNavCell& c = out.cells[ci];
+        for (int v = 0; v < 3; ++v) {
+            if (!r.f32(c.vertex[v][0]) || !r.f32(c.vertex[v][1]) || !r.f32(c.vertex[v][2])) {
+                return fail(error, "Navigation.ini vertex: " + r.error);
+            }
+        }
+        if (!r.i32(c.flag)) return fail(error, "Navigation.ini cell flag: " + r.error);
+        if (out.version >= 10) {
+            std::int32_t v10 = 0;
+            if (!r.i32(v10)) return fail(error, "Navigation.ini v10 field: " + r.error);
+        }
+        if (out.version >= 11) {
+            std::int32_t v11[3] = {};
+            if (!r.i32(v11[0]) || !r.i32(v11[1]) || !r.i32(v11[2])) {
+                return fail(error, "Navigation.ini v11 fields: " + r.error);
+            }
+        }
+        if (out.version >= 12) {
+            std::int32_t v12 = 0;
+            if (!r.i32(v12)) return fail(error, "Navigation.ini v12 field: " + r.error);
+        }
+    }
+    for (std::size_t ci = 0; ci < n; ++ci) {
+        for (int k = 0; k < 3; ++k) {
+            if (!r.i32(out.cells[ci].neighbors[k])) return fail(error, "Navigation.ini links: " + r.error);
+        }
+    }
+    // Some files append a link pair table.
+    if (r.remaining() >= 4) {
+        std::int32_t link_count = 0;
+        if (!r.i32(link_count) || link_count < 0 || link_count > 1'000'000 ||
+            static_cast<std::uint64_t>(link_count) * 8u > r.remaining()) {
+            return fail(error, "Navigation.ini link table: " + r.error);
+        }
+        if (!r.skip(static_cast<std::size_t>(link_count) * 8u)) return fail(error, "Navigation.ini link table: " + r.error);
+    }
+    out.cell_count = count;
     return true;
 }
 
@@ -839,6 +910,14 @@ bool load_etworld_grid(const std::string& world_folder_in, const std::string& gr
                     optional_warn("DecalInfo.ini", perr);
                 }
             }
+            std::vector<std::uint8_t> nb = provider(sec_path + "\\Navigation.ini");
+            if (!nb.empty()) {
+                if (parse_et_navmesh(nb, sec.navmesh, &perr)) {
+                    sec.has_navmesh = true;
+                } else {
+                    optional_warn("Navigation.ini", perr);
+                }
+            }
             std::vector<std::uint8_t> sb = provider(sec_path + "\\SoundInfo.ini");
             if (!sb.empty()) {
                 if (parse_et_sound_info(sb, sec.sound, &perr)) {
@@ -929,10 +1008,22 @@ std::string build_etworld_text(const EtWorld& world, const std::string& display_
             }
         }
         if (sec.water.present) {
-            std::snprintf(buf, sizeof(buf), "  water: %s%s | level %.2f | alpha %d x %d | grid %.1f | rivers %d\n",
+            std::snprintf(buf, sizeof(buf), "  water: %s%s | level %.2f | alpha %d x %d | grid %.1f | revAlpha %.3f | rivers %d\n",
                           sec.water.enabled ? "enabled" : "disabled", sec.water.new_format ? " (WATE v1)" : "",
                           static_cast<double>(sec.water.water_level), sec.water.alpha_width, sec.water.alpha_height,
-                          static_cast<double>(sec.water.grid_size), sec.water.river_count);
+                          static_cast<double>(sec.water.grid_size), static_cast<double>(sec.water.revision_alpha),
+                          sec.water.river_count);
+            text += buf;
+            for (std::size_t ri = 0; ri < sec.water.rivers.size() && ri < 32; ++ri) {
+                const EtWaterRiver& rv = sec.water.rivers[ri];
+                std::snprintf(buf, sizeof(buf), "    river [%zu] %s | width %.1f | points %zu | alpha %d x %d | revAlpha %.3f\n",
+                              ri, rv.name.c_str(), static_cast<double>(rv.width), rv.points.size(), rv.alpha_width,
+                              rv.alpha_height, static_cast<double>(rv.revision_alpha));
+                text += buf;
+            }
+        }
+        if (sec.has_navmesh) {
+            std::snprintf(buf, sizeof(buf), "  navmesh: v%d | cells %d\n", sec.navmesh.version, sec.navmesh.cell_count);
             text += buf;
         }
         if (sec.has_prop_info) {

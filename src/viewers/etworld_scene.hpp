@@ -24,7 +24,13 @@ struct EtWorldSceneOptions {
     bool terrain = true;
     bool props = true;
     bool water = true;
+    bool show_rivers = true;
+    bool show_event_areas = false;
+    bool show_decals = false;
+    bool show_navmesh = false;
     int max_props = 0; // 0 = unlimited (diagnostics/preview cap)
+    int max_event_areas = 300;
+    int max_decals = 300;
 };
 
 struct EtWorldSceneStats {
@@ -41,6 +47,13 @@ struct EtWorldSceneStats {
     int prop_vertices = 0;
     int prop_triangles = 0;
     int water_planes = 0;
+    int water_alpha_textures = 0;
+    int river_count = 0;
+    int river_quads = 0;
+    int event_area_overlays = 0;
+    int decal_overlays = 0;
+    int navmesh_cells = 0;
+    int navmesh_triangles = 0;
     int textures_resolved = 0;
     int textures_missing = 0;
     std::array<float, 3> bounds_min{0.0f, 0.0f, 0.0f};
