@@ -67,6 +67,8 @@ set(DNTOOLS_SOURCES
             src/viewers/material.cpp
             src/viewers/mesh_renderer.cpp
             src/viewers/ui_layout.cpp
+            src/viewers/etworld.cpp
+            src/viewers/etworld_scene.cpp
             # Audio (MP3-in-WAV / OGG / WAV decoders, mixer, ACT signal-11 scheduler)
             src/audio/audio_decode.cpp
             src/audio/audio_player.cpp

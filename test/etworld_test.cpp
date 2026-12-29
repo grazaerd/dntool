@@ -1,0 +1,659 @@
+// Tests for the EtWorld map/grid parser (src/viewers/etworld.{hpp,cpp}) and CPU scene builder
+// (src/viewers/etworld_scene.{hpp,cpp}).
+//
+// Build (from J:\dntool):
+//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/etworld_test.cpp \
+//     src/viewers/etworld.cpp src/viewers/etworld_scene.cpp src/viewers/msh.cpp \
+//     src/viewers/skn.cpp src/viewers/material.cpp src/viewers/skeleton.cpp \
+//     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
+//     build-release/lib/libdeflate/libdeflate.a -o test/etworld_test.exe
+//
+// Usage: etworld_test.exe [--no-pak] [--pak-dir <dir>]
+//   Scans all client mapdata grids (L:\DragonNest\Resource*.pak, override with DN_PAK_DIR
+//   or --pak-dir), parses all 1,069 GridInfo.ini files, loads representative full grids
+//   (1-1a, 100_1a, 32_3a WATE v1, nested 2-2a\27_gwang2, gm_map tile 200), verifies terrain/
+//   prop/event/water/decal/sound values, and builds terrain/prop preview scenes.
+
+#include "viewers/etworld.hpp"
+#include "viewers/etworld_scene.hpp"
+
+#include "pak/pak_core.hpp"
+#include "viewers/msh.hpp"
+#include "viewers/skn.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace dnt::viewers;
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+void checkImpl(bool ok, const char* expr, int line) {
+    ++gChecks;
+    if (!ok) {
+        ++gFailures;
+        std::printf("[FAIL] line %d: %s\n", line, expr);
+    }
+}
+#define check(expr) checkImpl((expr), #expr, __LINE__)
+
+std::string lowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string normalizeKey(std::string s) {
+    s = lowerAscii(std::move(s));
+    std::size_t a = 0;
+    while (a < s.size() && (s[a] == '\\' || s[a] == '/')) ++a;
+    s.erase(0, a);
+    for (char& c : s) {
+        if (c == '/') c = '\\';
+    }
+    return s;
+}
+
+std::string baseName(std::string_view p) {
+    const std::size_t s = p.rfind('\\');
+    return std::string(s == std::string_view::npos ? p : p.substr(s + 1));
+}
+
+struct Corpus {
+    bool ok = false;
+    std::vector<pak::PakFile> paks;
+    std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> refs; // lower path -> (pak, entry)
+    std::unordered_map<std::string, std::vector<std::string>> by_base;        // lower basename -> paths
+    std::size_t gridinfo_count = 0;
+
+    bool load(const fs::path& dir) {
+        std::vector<fs::path> paths;
+        std::error_code ec;
+        for (const auto& de : fs::directory_iterator(dir, ec)) {
+            if (!de.is_regular_file(ec)) continue;
+            if (lowerAscii(pak::pathToUtf8(de.path().extension())) == ".pak") paths.push_back(de.path());
+        }
+        std::sort(paths.begin(), paths.end());
+        if (paths.empty()) return false;
+        paks = pak::loadPaks(paths);
+        for (std::size_t pi = 0; pi < paks.size(); ++pi) {
+            const auto& es = paks[pi].entries();
+            for (std::size_t ei = 0; ei < es.size(); ++ei) {
+                const std::string key = normalizeKey(es[ei].fullPath);
+                if (key.rfind("mapdata\\", 0) != 0) continue;
+                refs[key] = {pi, ei};
+            }
+        }
+        for (const auto& kv : refs) by_base[baseName(kv.first)].push_back(kv.first);
+        for (auto& kv : by_base) std::sort(kv.second.begin(), kv.second.end());
+        for (const auto& kv : refs) {
+            if (kv.first.size() > 13 && kv.first.rfind("\\gridinfo.ini") == kv.first.size() - 13) {
+                ++gridinfo_count;
+            }
+        }
+        ok = true;
+        return true;
+    }
+
+    bool exists(const std::string& path) const { return refs.find(normalizeKey(path)) != refs.end(); }
+
+    std::vector<std::uint8_t> read(const std::string& path) const {
+        auto it = refs.find(normalizeKey(path));
+        if (it == refs.end()) return {};
+        const std::size_t pi = it->second.first, ei = it->second.second;
+        if (pi >= paks.size()) return {};
+        try {
+            const pak::Entry& e = paks[pi].entry(ei);
+            if (e.isTombstone()) return {};
+            return paks[pi].readSubfile(e);
+        } catch (...) {
+            return {};
+        }
+    }
+
+    std::string resolve(const std::string& name, const std::string& prefer_dir) const {
+        std::string clean = name;
+        while (!clean.empty() && (clean.back() == ' ' || clean.back() == '\t' || clean.back() == '\r' ||
+                                  clean.back() == '\n')) {
+            clean.pop_back();
+        }
+        if (clean.empty()) return {};
+        const std::string nkey = normalizeKey(clean);
+        if (!prefer_dir.empty()) {
+            const std::string exact = normalizeKey(prefer_dir + "\\" + clean);
+            if (refs.find(exact) != refs.end()) return exact;
+        }
+        auto it = by_base.find(baseName(nkey));
+        if (it == by_base.end()) return {};
+        const std::string pref = prefer_dir.empty() ? std::string() : normalizeKey(prefer_dir) + "\\";
+        for (const std::string& p : it->second) {
+            if (!pref.empty() && p.rfind(pref, 0) == 0) return p;
+        }
+        return it->second.front();
+    }
+};
+
+std::vector<std::uint8_t> makeBytes(std::initializer_list<int> vals) {
+    std::vector<std::uint8_t> out;
+    out.reserve(vals.size());
+    for (int v : vals) out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+    return out;
+}
+
+void appendU32(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void appendI32(std::vector<std::uint8_t>& b, std::int32_t v) { appendU32(b, static_cast<std::uint32_t>(v)); }
+void appendF32(std::vector<std::uint8_t>& b, float v) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    appendU32(b, u);
+}
+void appendStr(std::vector<std::uint8_t>& b, const std::string& s) {
+    appendI32(b, static_cast<std::int32_t>(s.size() + 1));
+    b.insert(b.end(), s.begin(), s.end());
+    b.push_back(0);
+}
+
+void testSynthetic() {
+    // World info: malformed magic/version/size.
+    {
+        std::vector<std::uint8_t> info(36, 0);
+        const char* magic = "Eternity World Infomation File";
+        std::memcpy(info.data(), magic, std::strlen(magic));
+        info[32] = 100;
+        EtWorldInfo wi;
+        std::string err;
+        check(parse_etworld_info(info, wi, &err));
+        check(wi.version == 100 && wi.magic == magic);
+        info[32] = 101;
+        check(!parse_etworld_info(info, wi, &err));
+        info[32] = 100;
+        info[0] = 'X';
+        check(!parse_etworld_info(info, wi, &err));
+        check(!parse_etworld_info(std::span<const std::uint8_t>(info.data(), 20), wi, &err));
+    }
+    // GridInfo 84 bytes and 89_bossa's 88-byte variant.
+    {
+        std::vector<std::uint8_t> gi;
+        gi.resize(64, 0);
+        std::memcpy(gi.data(), "Root", 4);
+        appendU32(gi, 1); appendU32(gi, 1); appendU32(gi, 100); appendU32(gi, 100); appendU32(gi, 50);
+        EtGridInfo g;
+        std::string err;
+        check(parse_etgrid_info(gi, g, &err));
+        check(g.parent_name == "Root" && g.grid_x == 1 && g.grid_width == 100 && g.tile_size == 50);
+        int wv = 0, hv = 0;
+        check(etworld_tile_counts(g, wv, hv, &err));
+        check(wv == 201 && hv == 201);
+        appendU32(gi, 0);
+        check(parse_etgrid_info(gi, g, &err));
+        g.tile_size = 0;
+        check(!etworld_tile_counts(g, wv, hv, &err));
+    }
+    // Path helpers incl. nested grid.
+    {
+        std::string wf, gn;
+        check(etworld_split_grid_info_path("mapdata\\grid\\2-2a\\27_gwang2\\gridinfo.ini", wf, gn));
+        check(wf == "mapdata" && gn == "2-2a\\27_gwang2");
+        check(!etworld_split_grid_info_path("mapdata\\grid\\foo\\other.ini", wf, gn));
+        check(etworld_grid_info_path("mapdata", "1-1a") == "mapdata\\Grid\\1-1a\\GridInfo.ini");
+        check(etworld_sector_path("mapdata", "1-1a", 2, 3) == "mapdata\\Grid\\1-1a\\2_3");
+    }
+    // Height: with and without collision array; truncated count.
+    {
+        std::vector<std::uint8_t> h;
+        appendF32(h, 0.5f);
+        appendI32(h, 4);
+        for (int i = 0; i < 4; ++i) { h.push_back(static_cast<std::uint8_t>(i)); h.push_back(0); }
+        EtTerrainHeights th;
+        std::string err;
+        check(parse_et_height(h, 4, th, &err));
+        check(th.height_multiply == 0.5f && th.heights.size() == 4 && !th.has_collisions);
+        check(th.heights[3] == 3);
+        for (int i = 0; i < 4; ++i) { h.push_back(static_cast<std::uint8_t>(10 + i)); h.push_back(0); }
+        th = EtTerrainHeights{};
+        check(parse_et_height(h, 4, th, &err));
+        check(th.has_collisions && th.collisions.size() == 4 && th.collisions[0] == 10);
+        check(!parse_et_height(h, 5, th, &err));
+        h.resize(10);
+        check(!parse_et_height(h, 4, th, &err));
+    }
+    // Alpha table weights B,G,R,A bytes -> packed DWORD A,R,G,B.
+    {
+        std::vector<std::uint8_t> a;
+        appendI32(a, 2);
+        a.insert(a.end(), {0x01, 0x02, 0x03, 0x04}); // B=1 G=2 R=3 A=4 -> 0x04030201
+        a.insert(a.end(), {0, 0, 0, 0xFF});
+        std::vector<std::uint32_t> out;
+        std::string err;
+        check(parse_et_alpha_table(a, 2, out, &err));
+        check(out.size() == 2 && out[0] == 0x04030201u && out[1] == 0xFF000000u);
+        check(!parse_et_alpha_table(a, 3, out, &err));
+        a.pop_back();
+        check(!parse_et_alpha_table(a, 2, out, &err));
+    }
+    // TexTable: one block with 2 layers and optional rotation section.
+    {
+        std::vector<std::uint8_t> t;
+        appendI32(t, 1);        // blockCount
+        appendI32(t, 1);        // type cliff
+        appendI32(t, 2);        // layers
+        appendStr(t, "A\\a.dds");
+        appendStr(t, "B\\b.dds");
+        appendI32(t, 2);
+        appendF32(t, 500.0f); appendF32(t, 1000.0f);
+        EtTexTable tt;
+        std::string err;
+        check(parse_et_tex_table(t, 1, 1, tt, &err));
+        check(tt.block_count == 1 && tt.blocks[0].layers.size() == 2 && tt.blocks[0].rotations.empty());
+        check(tt.blocks[0].layers[1] == "B\\b.dds" && tt.blocks[0].distances[1] == 1000.0f);
+        appendI32(t, 2); appendF32(t, 30.0f); appendF32(t, 60.0f);
+        tt = EtTexTable{};
+        check(parse_et_tex_table(t, 1, 1, tt, &err));
+        check(tt.blocks[0].rotations.size() == 2 && tt.blocks[0].rotations[1] == 60.0f);
+        check(!parse_et_tex_table(t, 2, 1, tt, &err));
+        t.push_back(0);
+        check(!parse_et_tex_table(t, 1, 1, tt, &err));
+    }
+    // Water: old enabled plane and WATE v1 with two extra maps.
+    {
+        std::vector<std::uint8_t> w;
+        w.push_back(1); // enable
+        appendI32(w, 2); appendI32(w, 2);
+        appendF32(w, 200.0f); appendF32(w, 5.0f); appendF32(w, 5.0f); appendF32(w, -15.0f);
+        w.insert(w.end(), 4, 128); // alpha 2x2
+        appendI32(w, 0); appendI32(w, 0); appendF32(w, 0.0f); appendI32(w, 0); appendI32(w, 255); appendF32(w, 1.0f);
+        appendStr(w, "water.fx");
+        appendI32(w, 0); // custom params
+        appendI32(w, 0); // rivers
+        EtWater water;
+        std::string err;
+        check(parse_et_water(w, water, &err));
+        check(water.present && water.enabled && !water.new_format && water.alpha_width == 2 && water.alpha_height == 2);
+        check(water.water_level == -15.0f && water.shader_name == "water.fx" && water.alpha.size() == 4);
+        std::vector<std::uint8_t> w1;
+        w1.insert(w1.end(), {'W', 'A', 'T', 'E'});
+        appendI32(w1, 1);
+        w1.insert(w1.end(), w.begin(), w.end());
+        // Insert the two extra 2x2 maps after the alpha map (offset 25 + 4).
+        w1.insert(w1.begin() + 4 + 4 + 25 + 4, 8, 64);
+        water = EtWater{};
+        check(parse_et_water(w1, water, &err));
+        check(water.new_format && water.enabled && water.alpha.size() == 4);
+        check(!parse_et_water(makeBytes({1, 2, 3}), water, &err));
+    }
+    // PropInfo PROP v3: one record with tables.
+    {
+        std::vector<std::uint8_t> p;
+        p.insert(p.end(), {'P', 'R', 'O', 'P'});
+        appendI32(p, 3);      // version
+        appendI32(p, 77);     // unique counter
+        appendI32(p, 1);      // prop count
+        appendI32(p, 644 + 1024 + 16); // record size (struct + custom block + 4 empty table counts)
+        const std::size_t payload = p.size();
+        p.resize(payload + 644, 0);
+        std::memcpy(p.data() + payload, "Test_Prop.skn", 13);
+        auto putF = [&](std::size_t off, float v) { std::memcpy(p.data() + payload + off, &v, 4); };
+        auto putI = [&](std::size_t off, std::int32_t v) { std::memcpy(p.data() + payload + off, &v, 4); };
+        putF(64, 1.0f); putF(68, 2.0f); putF(72, 3.0f);
+        putF(76, 10.0f); putF(80, 20.0f); putF(84, 30.0f);
+        putF(88, 2.0f); putF(92, 3.0f); putF(96, 4.0f);
+        p[payload + 100] = 1; p[payload + 101] = 1;
+        putI(104, 9);
+        p[payload + 108] = 1;
+        putI(112, 4);
+        p.resize(p.size() + 1024, 0);
+        appendI32(p, 0); appendI32(p, 0); appendI32(p, 0); appendI32(p, 0);
+        EtPropInfo pi;
+        std::string err;
+        check(parse_et_prop_info(p, pi, &err));
+        check(pi.version == 3 && pi.unique_counter == 77 && pi.props.size() == 1);
+        if (!pi.props.empty()) {
+            const EtProp& pr = pi.props[0];
+            check(pr.name == "Test_Prop.skn" && pr.position[0] == 1.0f && pr.rotation[1] == 20.0f &&
+                  pr.scale[2] == 4.0f && pr.unique_id == 9 && pr.nav_type == 4 && pr.cast_shadow && pr.ignore_build_nav);
+        }
+        check(!parse_et_prop_info(std::span<const std::uint8_t>(p.data(), p.size() - 1), pi, &err));
+    }
+    // EventAreaInfo old and EVENT v1.
+    {
+        std::vector<std::uint8_t> e;
+        appendI32(e, 5); // counter
+        appendI32(e, 1); // controls
+        appendI32(e, 1); // control id
+        appendI32(e, 1); // areas
+        appendStr(e, "Gate 1");
+        appendF32(e, -10.0f); appendF32(e, 0.0f); appendF32(e, -20.0f);
+        appendF32(e, 10.0f); appendF32(e, 0.0f); appendF32(e, 20.0f);
+        appendF32(e, 45.0f); appendI32(e, 123);
+        e.resize(e.size() + 508 + 1024, 0);
+        appendI32(e, 0); appendI32(e, 0); appendI32(e, 0); appendI32(e, 0);
+        EtEventInfo ev;
+        std::string err;
+        check(parse_et_event_info(e, ev, &err));
+        check(!ev.new_format && ev.counter == 5 && ev.areas.size() == 1);
+        if (!ev.areas.empty()) {
+            check(ev.areas[0].control_id == 1 && ev.areas[0].name == "Gate 1" && ev.areas[0].min[2] == -20.0f &&
+                  ev.areas[0].rotate == 45.0f && ev.areas[0].unique_id == 123);
+        }
+        std::vector<std::uint8_t> e1;
+        e1.insert(e1.end(), {'E', 'V', 'E', 'N', 'T'});
+        appendI32(e1, 1);
+        e1.insert(e1.end(), e.begin(), e.end());
+        // Insert extra0/extra1 after area unique id: header 5+4+8=17? Old area starts after header; locate by rebuild easier:
+        std::vector<std::uint8_t> e2;
+        e2.insert(e2.end(), {'E', 'V', 'E', 'N', 'T'});
+        appendI32(e2, 1);
+        appendI32(e2, 5); appendI32(e2, 1); appendI32(e2, 1); appendI32(e2, 1);
+        appendStr(e2, "Gate 1");
+        appendF32(e2, -10.0f); appendF32(e2, 0.0f); appendF32(e2, -20.0f);
+        appendF32(e2, 10.0f); appendF32(e2, 0.0f); appendF32(e2, 20.0f);
+        appendF32(e2, 45.0f); appendI32(e2, 123);
+        appendI32(e2, 0); appendI32(e2, 360);
+        e2.resize(e2.size() + 508 + 1024, 0);
+        appendI32(e2, 0); appendI32(e2, 0); appendI32(e2, 0); appendI32(e2, 0);
+        ev = EtEventInfo{};
+        check(parse_et_event_info(e2, ev, &err));
+        check(ev.new_format && ev.version == 1 && ev.areas.size() == 1 && ev.areas[0].name == "Gate 1");
+    }
+    // DecalInfo and SoundInfo.
+    {
+        std::vector<std::uint8_t> d;
+        appendI32(d, 1);
+        d.resize(4 + 228, 0);
+        float pos[2] = {-4505.5f, 4504.5f}, radius = 2500.0f, rot = 0.0f, alpha = 0.5f;
+        std::memcpy(d.data() + 4 + 0, pos, 8);
+        std::memcpy(d.data() + 4 + 8, &radius, 4);
+        std::memcpy(d.data() + 4 + 12, &rot, 4);
+        std::memcpy(d.data() + 4 + 32, &alpha, 4);
+        std::memcpy(d.data() + 4 + 36, "DefaultLayerTexture.dds", 24);
+        std::vector<EtDecal> dec;
+        std::string err;
+        check(parse_et_decal_info(d, dec, &err));
+        check(dec.size() == 1 && dec[0].texture == "DefaultLayerTexture.dds" && dec[0].radius == 2500.0f);
+        check(!parse_et_decal_info(std::span<const std::uint8_t>(d.data(), 100), dec, &err));
+        std::vector<std::uint8_t> s;
+        appendStr(s, "bgm.ogg");
+        appendF32(s, 0.75f);
+        appendI32(s, 1);
+        appendStr(s, "SoundObject - 000");
+        appendStr(s, "Waterfall.ogg");
+        appendF32(s, 1.0f); appendF32(s, 2.0f); appendF32(s, 3.0f);
+        appendF32(s, 500.0f); appendF32(s, 0.5f); appendF32(s, 0.8f);
+        s.push_back(1);
+        EtSoundInfo si;
+        check(parse_et_sound_info(s, si, &err));
+        check(si.bgm == "bgm.ogg" && si.volume == 0.75f && si.envs.size() == 1 && si.envs[0].file == "Waterfall.ogg" &&
+              si.envs[0].stream && si.envs[0].range == 500.0f);
+    }
+}
+
+struct GridExpect {
+    std::string name;
+    std::uint32_t width = 0;
+    std::uint32_t tile = 50;
+    int wv = 0;
+    int blocks = 0;
+    int prop_version = -1;
+    std::size_t props = 0;
+    bool expect_water = false;
+    bool water_new = false;
+};
+
+void testGrid(const Corpus& c, const GridExpect& ex) {
+    EtWorld world;
+    std::string err;
+    const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+    const bool ok = load_etworld_grid("mapdata", ex.name, provider, world, &err);
+    check(ok);
+    if (!ok) {
+        std::printf("  grid %s: %s\n", ex.name.c_str(), err.c_str());
+        return;
+    }
+    check(world.grid.grid_x == 1 && world.grid.grid_y == 1);
+    if (ex.width != 0) check(world.grid.grid_width == ex.width && world.grid.grid_height == ex.width);
+    if (ex.tile != 0) check(world.grid.tile_size == ex.tile);
+    check(world.sectors.size() == 1);
+    if (world.sectors.empty()) return;
+    const EtSector& sec = world.sectors[0];
+    if (ex.wv != 0) check(sec.terrain.width_vertices == ex.wv && sec.terrain.height_vertices == ex.wv);
+    check(sec.terrain.has_heights && !sec.terrain.heights.empty());
+    if (ex.blocks != 0) check(sec.terrain.blocks_x * sec.terrain.blocks_y == ex.blocks);
+    if (ex.blocks != 0 && sec.terrain.has_tex) check(sec.terrain.tex.block_count == ex.blocks);
+    if (ex.prop_version >= 0) {
+        check(sec.has_prop_info && sec.prop_info.version == ex.prop_version);
+        check(sec.prop_info.props.size() == ex.props);
+    }
+    if (ex.expect_water) {
+        check(sec.water.present);
+        check(sec.water.new_format == ex.water_new);
+    }
+    if (!world.warnings.empty()) {
+        std::printf("  grid %s warnings (%zu):\n", ex.name.c_str(), world.warnings.size());
+        for (const std::string& w : world.warnings) std::printf("    %s\n", w.c_str());
+    }
+    check(world.warnings.empty());
+}
+
+void testCorpus(const fs::path& pak_dir) {
+    Corpus c;
+    if (!c.load(pak_dir)) {
+        std::printf("no client PAKs in %s - corpus tests skipped\n", pak_dir.string().c_str());
+        return;
+    }
+    std::printf("corpus: %zu PAKs, %zu mapdata effective paths, %zu gridinfo.ini\n", c.paks.size(), c.refs.size(),
+                c.gridinfo_count);
+    check(c.gridinfo_count == 1069);
+
+    // World header.
+    {
+        std::vector<std::uint8_t> info = c.read("mapdata\\infomation");
+        EtWorldInfo wi;
+        std::string err;
+        check(parse_etworld_info(info, wi, &err));
+        check(wi.magic == "Eternity World Infomation File" && wi.version == 100);
+    }
+    // All GridInfo.ini files parse.
+    std::size_t grid_ok = 0, grid_bad = 0;
+    for (const auto& kv : c.refs) {
+        if (kv.first.size() <= 13 || kv.first.rfind("\\gridinfo.ini") != kv.first.size() - 13) continue;
+        const std::vector<std::uint8_t> b = c.read(kv.first);
+        EtGridInfo gi;
+        std::string err;
+        if (parse_etgrid_info(b, gi, &err)) ++grid_ok;
+        else {
+            ++grid_bad;
+            if (grid_bad <= 5) std::printf("GridInfo fail %s: %s\n", kv.first.c_str(), err.c_str());
+        }
+    }
+    std::printf("GridInfo parsed: %zu ok, %zu bad\n", grid_ok, grid_bad);
+    check(grid_ok == 1069 && grid_bad == 0);
+
+    // Representative full grids.
+    testGrid(c, {"1-1a", 100, 50, 201, 16, 3, 107, true, false});
+    testGrid(c, {"100_1a", 200, 50, 401, 64, 0, 191, true, false});
+    testGrid(c, {"32_3a", 0, 0, 0, 0, -1, 0, true, true});
+    testGrid(c, {"2-2a\\27_gwang2", 200, 50, 401, 64, -1, 0, false, false});
+    testGrid(c, {"gm_map", 150, 200, 76, 4, -1, 0, false, false});
+    testGrid(c, {"sainthaven", 400, 50, 801, 256, -1, 1478, true, false});
+    // Missing Height.ini is tolerated (monolith_gate_event and rhadames_worldzone_titlerenewal).
+    {
+        EtWorld w;
+        std::string err;
+        const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+        check(load_etworld_grid("mapdata", "monolith_gate_event", provider, w, &err));
+        check(w.missing_terrain_sectors == 1 && !w.sectors.empty() && !w.sectors[0].terrain.has_heights);
+        EtWorld w2;
+        check(load_etworld_grid("mapdata", "103_1a", provider, w2, &err));
+        if (!w2.sectors.empty()) {
+            check(w2.sectors[0].has_event_info && w2.sectors[0].event_info.new_format);
+            check(w2.sectors[0].event_info.version == 1 && w2.sectors[0].event_info.areas.size() >= 73);
+        }
+    }
+
+    // Full parse check on 1-1a details.
+    {
+        EtWorld w;
+        std::string err;
+        const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+        check(load_etworld_grid("mapdata", "1-1a", provider, w, &err));
+        if (!w.sectors.empty()) {
+            const EtSector& sec = w.sectors[0];
+            check(sec.terrain.has_alpha && sec.terrain.alpha.size() == 40401);
+            check(sec.terrain.has_tex && sec.terrain.tex.block_count == 16);
+            check(sec.terrain.has_attribute && sec.terrain.attribute.block_size == 50);
+            check(sec.terrain.has_sector_size && sec.terrain.sector_size.radius == 10000.0f);
+            check(sec.terrain.has_collisions == false);
+            check(sec.has_event_info && !sec.event_info.new_format && !sec.event_info.areas.empty());
+            check(sec.has_sound_info && sec.has_decal_info && sec.decals.empty());
+            check(sec.has_trigger_define && !sec.trigger_defines.empty());
+            check(sec.has_trigger_info && !sec.triggers.empty());
+            check(!sec.triggers[0].name.empty() && !sec.triggers[0].category.empty());
+            check(sec.water.present && !sec.water.new_format && sec.water.alpha_width == 512);
+            check(sec.prop_info.props.size() == 107);
+            if (!sec.prop_info.props.empty()) {
+                const EtProp& p0 = sec.prop_info.props[0];
+                check(!p0.name.empty() && p0.name.size() > 4 && lowerAscii(p0.name.substr(p0.name.size() - 4)) == ".skn");
+                check(std::isfinite(p0.scale[0]) && p0.scale[0] != 0.0f);
+            }
+            // Prop v0 header (100_1a) and WATE v1 (32_3a) were covered by testGrid; check names too.
+        }
+        std::string text = build_etworld_text(w, "1-1a");
+        check(text.find("EtWorld: 1-1a") != std::string::npos);
+        check(text.find("props: 107") != std::string::npos);
+        check(text.find("SECTOR [0,0]") != std::string::npos);
+    }
+    // 100_1a water level / WATE v1 details.
+    {
+        EtWorld w;
+        std::string err;
+        const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+        check(load_etworld_grid("mapdata", "100_1a", provider, w, &err));
+        if (!w.sectors.empty()) {
+            check(w.sectors[0].water.present && w.sectors[0].water.enabled);
+            check(std::fabs(w.sectors[0].water.water_level - (-1680.0f)) < 0.01f);
+        }
+        EtWorld w2;
+        check(load_etworld_grid("mapdata", "32_3a", provider, w2, &err));
+        if (!w2.sectors.empty()) {
+            check(w2.sectors[0].water.present && w2.sectors[0].water.new_format);
+            check(w2.sectors[0].water.alpha_width > 0 && w2.sectors[0].water.alpha.size() > 0);
+        }
+    }
+    // gm_map 8-byte PropInfo? At minimum loader must tolerate it without failing the grid.
+    {
+        EtWorld w;
+        std::string err;
+        const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+        check(load_etworld_grid("mapdata", "gm_map", provider, w, &err));
+        if (!w.sectors.empty()) {
+            const std::size_t raw_prop_size = c.read("mapdata\\grid\\gm_map\\0_0\\propinfo.ini").size();
+            std::printf("gm_map propinfo bytes=%zu parsed=%d props=%zu warnings=%zu\n", raw_prop_size,
+                        w.sectors[0].has_prop_info ? 1 : 0, w.sectors[0].prop_info.props.size(), w.warnings.size());
+        }
+    }
+
+    // Scene builder: terrain-only on 1-1a (full 16 blocks), then a small prop subset.
+    {
+        EtWorld w;
+        std::string err;
+        const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+        check(load_etworld_grid("mapdata", "1-1a", provider, w, &err));
+        const EtWorldReadFn read_fn = [&](const std::string& p) { return c.read(p); };
+        const EtWorldResolveFn resolve_fn = [&](const std::string& n, const std::string& prefer) {
+            return c.resolve(n, prefer);
+        };
+        EtWorldScene terrain_scene;
+        EtWorldSceneOptions topts;
+        topts.terrain = true;
+        topts.props = false;
+        topts.water = false;
+        check(build_etworld_scene(w, topts, read_fn, resolve_fn, terrain_scene, &err));
+        check(terrain_scene.terrain.size() == 16);
+        check(terrain_scene.stats.terrain_blocks == 16);
+        check(terrain_scene.stats.terrain_vertices == 16 * 51 * 51);
+        check(terrain_scene.stats.terrain_triangles == 16 * 50 * 50 * 2);
+        if (!terrain_scene.terrain.empty()) {
+            const TerrainBatch& b = terrain_scene.terrain[0];
+            check(b.vertices.size() == 51 * 51 && b.indices.size() == 50 * 50 * 6);
+            bool weights_ok = true;
+            for (const TerrainVertex& v : b.vertices) {
+                const float s = v.weights[0] + v.weights[1] + v.weights[2] + v.weights[3];
+                if (!(s > 0.99f && s < 1.01f)) weights_ok = false;
+            }
+            check(weights_ok);
+            const float ux = std::fabs(b.vertices[0].nrm[1]);
+            check(ux > 0.5f && ux <= 1.0001f);
+        }
+        // Bounds should cover the 100x100 map: x,z in [-5000, +5000].
+        check(terrain_scene.stats.has_bounds);
+        check(std::fabs(terrain_scene.stats.bounds_min[0] - (-5000.0f)) < 0.01f);
+        check(std::fabs(terrain_scene.stats.bounds_max[0] - 5000.0f) < 0.01f);
+
+        EtWorldSceneOptions popts;
+        popts.terrain = false;
+        popts.props = true;
+        popts.water = false;
+        popts.max_props = 8;
+        EtWorldScene prop_scene;
+        const bool prop_ok = build_etworld_scene(w, popts, read_fn, resolve_fn, prop_scene, &err);
+        check(prop_ok);
+        std::printf("  props preview (cap 8): total=%d loaded=%d missing=%d failed=%d meshes=%d verts=%d tris=%d\n",
+                    prop_scene.stats.props_total, prop_scene.stats.props_loaded, prop_scene.stats.props_missing_asset,
+                    prop_scene.stats.props_failed, prop_scene.stats.prop_meshes, prop_scene.stats.prop_vertices,
+                    prop_scene.stats.prop_triangles);
+        check(prop_scene.stats.props_total == 107);
+        check(prop_scene.stats.props_loaded > 0);
+        check(prop_scene.stats.prop_meshes > 0);
+        check(prop_scene.stats.prop_vertices > 0 && prop_scene.stats.prop_triangles > 0);
+        check(prop_scene.msh.meshes.size() == prop_scene.skn.entries.size());
+        check(prop_scene.msh.meshes.size() == static_cast<std::size_t>(prop_scene.stats.prop_meshes));
+        check(prop_scene.stats.has_bounds);
+
+        // Water plane: 1-1a sample has an old disabled water; 100_1a is enabled -> one synthetic plane.
+        EtWorld w100;
+        check(load_etworld_grid("mapdata", "100_1a", provider, w100, &err));
+        EtWorldSceneOptions wopts;
+        wopts.terrain = false;
+        wopts.props = false;
+        wopts.water = true;
+        EtWorldScene water_scene;
+        check(build_etworld_scene(w100, wopts, read_fn, resolve_fn, water_scene, &err));
+        check(water_scene.stats.water_planes == 1);
+        check(water_scene.msh.meshes.size() == 1 && water_scene.skn.entries.size() == 1);
+        check(water_scene.stats.has_bounds);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    bool scan_paks = true;
+    fs::path pak_dir = "L:\\DragonNest";
+    if (const char* env = std::getenv("DN_PAK_DIR"); env && *env) pak_dir = env;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--no-pak") scan_paks = false;
+        else if (std::string_view(argv[i]) == "--pak-dir" && i + 1 < argc) pak_dir = argv[++i];
+    }
+    testSynthetic();
+    if (scan_paks) testCorpus(pak_dir);
+    std::printf("%d checks, %d failures\n", gChecks, gFailures);
+    if (gFailures == 0) std::printf("ALL ETWORLD TESTS PASSED\n");
+    return gFailures == 0 ? 0 : 1;
+}

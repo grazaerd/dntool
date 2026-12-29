@@ -47,6 +47,8 @@
 #include "viewers/ani.hpp"
 #include "viewers/mesh_renderer.hpp"
 #include "viewers/ui_layout.hpp"
+#include "viewers/etworld.hpp"
+#include "viewers/etworld_scene.hpp"
 
 namespace ImWindow {
 class ImwWindowManagerDX11;
@@ -152,6 +154,15 @@ private:
     };
     const UiTextureEntry* getUiTexture(const std::string& name);
 
+    // EtWorld map/grid viewer (Infomation / GridInfo.ini)
+    bool openEtWorld(std::vector<std::uint8_t>& bytes, const std::string& fullPath);
+    bool loadEtWorldGrid(const std::string& gridName);
+    void rebuildEtWorldScene();
+    void drawEtWorldViewer();
+    void drawEtWorldCanvas();
+    void resetEtWorldCamera();
+    void enumerateEtWorldGrids(const std::string& worldFolder);
+
     // Mesh / skeleton animation (MSH + SKN + ANI + ACT)
     bool openMsh(std::vector<std::uint8_t>& bytes, const std::string& fullPath);
     void reloadMeshScene();
@@ -224,7 +235,7 @@ private:
     dnt::DntRelations m_relations;
     std::atomic<std::uint64_t> m_openGen{0};
 
-    enum class ViewerKind { None, Dnt, Text, Image, Mesh, Act, Ui, Default };
+    enum class ViewerKind { None, Dnt, Text, Image, Mesh, Act, Ui, EtWorld, Default };
     ViewerKind m_kind = ViewerKind::None;
     EntryRef m_currentRef;
     std::string m_currentPath;
@@ -269,6 +280,21 @@ private:
     bool m_uiShowHidden = false;
     bool m_uiOutlines = false;
     std::unordered_map<std::string, UiTextureEntry> m_uiTextures;
+
+    // EtWorld viewer state
+    std::optional<dnt::viewers::EtWorld> m_etWorld;
+    dnt::viewers::EtWorldScene m_etWorldScene;
+    std::vector<std::string> m_etWorldGrids;
+    std::string m_etWorldPath;
+    std::string m_etWorldGrid;
+    std::string m_etWorldSummary;
+    char m_etWorldGridFilter[128] = {};
+    bool m_etWorldPreview = true;
+    bool m_etWorldShowTerrain = true;
+    bool m_etWorldShowProps = true;
+    bool m_etWorldShowWater = true;
+    bool m_etWorldSceneDirty = true;
+    bool m_etWorldCameraNeedsReset = true;
 
     // 3D mesh / animation viewer state
     dnt::viewers::MeshRenderer m_meshRenderer;

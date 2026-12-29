@@ -100,6 +100,13 @@ struct MeshVertex {
 };
 static_assert(sizeof(MeshVertex) == 32, "MeshVertex stride");
 
+struct alignas(16) TerrainCB {
+    float distances[4]; // world units per UV repeat (<= 0 -> 1)
+    float rotations[4]; // degrees around the up axis
+};
+static_assert(sizeof(TerrainCB) == 32, "TerrainCB layout");
+static_assert(sizeof(TerrainVertex) == 40, "TerrainVertex stride");
+
 struct GridVertex {
     float pos[3];
     float col[4];
@@ -292,6 +299,135 @@ float4 PSMain(PSIn i, bool frontFace : SV_IsFrontFace) : SV_Target
         // Premultiplied alpha: blend state is ONE / INV_SRC_ALPHA.
         return float4(rgb * alpha, alpha);
     }
+    return float4(rgb, 1.0);
+}
+)HLSL";
+
+// --- Layered terrain shaders -------------------------------------------------------------------
+// Same FrameCB at b0 and vertex transform / normal transform / light formula as the mesh shaders.
+// TerrainCB at b1 holds 4 layer distances (world units per UV repeat) and rotations (degrees).
+constexpr const char* kTerrainVS = R"HLSL(
+cbuffer FrameCB : register(b0)
+{
+    float4 uCenterScale;
+    float4 uEyeFocal;
+    float4 uAngles;
+    float4 uViewport;
+    float4 uLightAmbient;
+    float4 uLightDir;
+    float4 uLightDir2;
+};
+
+struct VSIn
+{
+    float3 pos     : POSITION;
+    float3 nrm     : NORMAL;
+    float4 weights : TEXCOORD0;
+};
+
+struct VSOut
+{
+    float4 pos     : SV_Position;
+    float3 viewPos : TEXCOORD0;
+    float3 viewNrm : TEXCOORD1;
+    float2 worldXZ : TEXCOORD2;
+    float4 weights : TEXCOORD3;
+};
+
+VSOut VSMain(VSIn i)
+{
+    float3 p = (i.pos - uCenterScale.xyz) * uCenterScale.w - uEyeFocal.xyz;
+    float cosX = uAngles.x, sinX = uAngles.y, cosY = uAngles.z, sinY = uAngles.w;
+    float x1 = p.x * cosY + p.z * sinY;
+    float z1 = -p.x * sinY + p.z * cosY;
+    float y2 = p.y * cosX - z1 * sinX;
+    float z2 = p.y * sinX + z1 * cosX;
+    float nx1 = i.nrm.x * cosY + i.nrm.z * sinY;
+    float nz1 = -i.nrm.x * sinY + i.nrm.z * cosY;
+
+    float focal = uEyeFocal.w;
+    float halfW = max(uViewport.x, 1.0);
+    float halfH = max(uViewport.y, 1.0);
+    float depth = min((z2 - 1.0) / 99999.0, 1.0);
+
+    VSOut o;
+    o.pos = float4(x1 * focal / halfW, y2 * focal / halfH, depth * z2, z2);
+    o.viewPos = float3(x1, y2, z2);
+    o.viewNrm = float3(nx1, i.nrm.y * cosX - nz1 * sinX, i.nrm.y * sinX + nz1 * cosX);
+    o.worldXZ = i.pos.xz;
+    o.weights = i.weights;
+    return o;
+}
+)HLSL";
+
+constexpr const char* kTerrainPS = R"HLSL(
+cbuffer FrameCB : register(b0)
+{
+    float4 uCenterScale;
+    float4 uEyeFocal;
+    float4 uAngles;
+    float4 uViewport;
+    float4 uLightAmbient;
+    float4 uLightDir;
+    float4 uLightDir2;
+};
+cbuffer TerrainCB : register(b1)
+{
+    float4 uTerrainDistances;
+    float4 uTerrainRotations;
+};
+
+Texture2D uLayer0 : register(t0);
+Texture2D uLayer1 : register(t1);
+Texture2D uLayer2 : register(t2);
+Texture2D uLayer3 : register(t3);
+SamplerState uSamp : register(s0);
+
+struct PSIn
+{
+    float4 pos     : SV_Position;
+    float3 viewPos : TEXCOORD0;
+    float3 viewNrm : TEXCOORD1;
+    float2 worldXZ : TEXCOORD2;
+    float4 weights : TEXCOORD3;
+};
+
+float4 SampleLayer(Texture2D tex, float2 xz, float weight, float rotDeg, float dist)
+{
+    float d = (dist > 1e-6) ? dist : 1.0;
+    float rad = radians(rotDeg);
+    float c = cos(rad), s = sin(rad);
+    float2 p = float2(xz.x * c - xz.y * s, xz.x * s + xz.y * c);
+    return weight * tex.Sample(uSamp, p / d);
+}
+
+float4 PSMain(PSIn i, bool frontFace : SV_IsFrontFace) : SV_Target
+{
+    float4 w = i.weights;
+    float sum = w.x + w.y + w.z + w.w;
+    if (sum <= 1e-5)
+        w = float4(1.0, 0.0, 0.0, 0.0);
+    else
+        w /= sum;
+
+    float4 texel = float4(0.0, 0.0, 0.0, 0.0);
+    texel += SampleLayer(uLayer0, i.worldXZ, w.x, uTerrainRotations.x, uTerrainDistances.x);
+    texel += SampleLayer(uLayer1, i.worldXZ, w.y, uTerrainRotations.y, uTerrainDistances.y);
+    texel += SampleLayer(uLayer2, i.worldXZ, w.z, uTerrainRotations.z, uTerrainDistances.z);
+    texel += SampleLayer(uLayer3, i.worldXZ, w.w, uTerrainRotations.w, uTerrainDistances.w);
+
+    float3 n;
+    float nl = length(i.viewNrm);
+    if (nl > 0.01) n = i.viewNrm / nl;
+    else n = normalize(-cross(ddx(i.viewPos), ddy(i.viewPos)));
+    if (!frontFace) n = -n; // two-sided lighting
+    float ndl = 0.85 * max(0.0, dot(n, normalize(uLightDir.xyz)))
+              + 0.45 * max(0.0, dot(n, normalize(uLightDir2.xyz)));
+    const float3 ambient = float3(0.7, 0.7, 0.7);
+    const float3 diffuse = float3(1.0, 1.0, 1.0);
+    float3 rgb = (ambient * uLightAmbient.rgb + diffuse * ndl) * texel.rgb;
+    rgb += texel.rgb * ambient * 0.35; // emissive (same style as the mesh PS emissive term)
+    rgb = clamp(rgb, 0.0, 1.0);
     return float4(rgb, 1.0);
 }
 )HLSL";
@@ -639,6 +775,12 @@ struct MeshRenderer::Impl {
     ID3D11InputLayout* grid_layout = nullptr;
     ID3D11Buffer* frame_cb = nullptr;
     ID3D11Buffer* material_cb = nullptr;
+
+    // Layered terrain pipeline objects (separate 40-byte vertex layout; MeshVertex unchanged).
+    ID3D11VertexShader* terrain_vs = nullptr;
+    ID3D11PixelShader* terrain_ps = nullptr;
+    ID3D11InputLayout* terrain_layout = nullptr;
+    ID3D11Buffer* terrain_cb = nullptr;
     ID3D11RasterizerState* rs_solid = nullptr;
     ID3D11RasterizerState* rs_wire = nullptr;
     ID3D11DepthStencilState* ds_write = nullptr;
@@ -707,6 +849,12 @@ struct MeshRenderer::Impl {
     std::array<float, 3> center{0.0f, 0.0f, 0.0f};
     float norm_scale = 1.0f;
     float raw_extent = 1.0f;
+    std::array<float, 3> mesh_bounds_min{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> mesh_bounds_max{0.0f, 0.0f, 0.0f};
+    bool has_mesh_bounds = false;
+    std::array<float, 3> terrain_bounds_min{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> terrain_bounds_max{0.0f, 0.0f, 0.0f};
+    bool has_terrain_bounds = false;
     TextureProvider provider; // valid only during set_scene()
 
     struct TexEntry {
@@ -716,6 +864,18 @@ struct MeshRenderer::Impl {
     std::unordered_map<std::string, TexEntry> textures; // key: lowercased dds name
     int loaded_textures = 0;
     int missing_textures = 0;
+
+    struct GpuTerrainBatch {
+        ID3D11Buffer* vb = nullptr;
+        ID3D11Buffer* ib = nullptr;
+        UINT vertex_count = 0;
+        UINT index_count = 0;
+        std::array<ID3D11ShaderResourceView*, 4> srvs{nullptr, nullptr, nullptr, nullptr};
+        float distances[4] = {500.0f, 500.0f, 500.0f, 500.0f};
+        float rotations[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    };
+    std::vector<GpuTerrainBatch> terrain_batches;
+    std::unordered_map<std::string, TexEntry> terrain_textures; // terrain-owned DDS cache
 
     struct GpuMesh {
         int mesh_index = 0;
@@ -903,7 +1063,69 @@ struct MeshRenderer::Impl {
         missing_textures = 0;
     }
 
+    void release_terrain() {
+        for (GpuTerrainBatch& b : terrain_batches) {
+            safe_release(b.vb);
+            safe_release(b.ib);
+        }
+        terrain_batches.clear();
+        for (auto& kv : terrain_textures) {
+            safe_release(kv.second.srv);
+            safe_release(kv.second.tex);
+        }
+        terrain_textures.clear();
+        has_terrain_bounds = false;
+        terrain_bounds_min = {0.0f, 0.0f, 0.0f};
+        terrain_bounds_max = {0.0f, 0.0f, 0.0f};
+    }
+
+    void release_terrain_pipeline() {
+        release_terrain();
+        safe_release(terrain_layout);
+        safe_release(terrain_vs);
+        safe_release(terrain_ps);
+        safe_release(terrain_cb);
+    }
+
+    // Recomputes center / raw_extent / norm_scale from the mesh scene bounds (if any) unioned
+    // with the terrain bounds (if any).
+    void recompute_bounds() {
+        bool any = false;
+        float mn[3] = {0.0f, 0.0f, 0.0f};
+        float mx[3] = {0.0f, 0.0f, 0.0f};
+        const auto include = [&](const std::array<float, 3>& lo, const std::array<float, 3>& hi) {
+            if (!any) {
+                for (int i = 0; i < 3; ++i) {
+                    mn[i] = lo[static_cast<std::size_t>(i)];
+                    mx[i] = hi[static_cast<std::size_t>(i)];
+                }
+                any = true;
+            } else {
+                for (int i = 0; i < 3; ++i) {
+                    mn[i] = std::min(mn[i], lo[static_cast<std::size_t>(i)]);
+                    mx[i] = std::max(mx[i], hi[static_cast<std::size_t>(i)]);
+                }
+            }
+        };
+        if (has_mesh_bounds) include(mesh_bounds_min, mesh_bounds_max);
+        if (has_terrain_bounds) include(terrain_bounds_min, terrain_bounds_max);
+        if (!any) {
+            bounds_min = {0.0f, 0.0f, 0.0f};
+            bounds_max = {0.0f, 0.0f, 0.0f};
+            center = {0.0f, 0.0f, 0.0f};
+            raw_extent = 1.0f;
+            norm_scale = 1.0f;
+            return;
+        }
+        bounds_min = {mn[0], mn[1], mn[2]};
+        bounds_max = {mx[0], mx[1], mx[2]};
+        center = {(mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f};
+        raw_extent = std::max({1e-3f, mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]});
+        norm_scale = kNormalizedExtent / raw_extent;
+    }
+
     void release_scene() {
+        release_terrain();
         for (GpuMesh& g : meshes) {
             safe_release(g.vb);
             safe_release(g.ib);
@@ -921,6 +1143,7 @@ struct MeshRenderer::Impl {
         frame_count = 0;
         frame = 0.0f;
         has_scene = false;
+        has_mesh_bounds = false;
         deformed.clear();
         vertex_scratch.clear();
         vertices_dirty = false;
@@ -938,6 +1161,7 @@ struct MeshRenderer::Impl {
         safe_release(grid_layout);
         safe_release(frame_cb);
         safe_release(material_cb);
+        release_terrain_pipeline();
         safe_release(rs_solid);
         safe_release(rs_wire);
         safe_release(ds_write);
@@ -1133,6 +1357,37 @@ struct MeshRenderer::Impl {
             ++missing_textures;
         }
         auto inserted = textures.emplace(key, entry);
+        return inserted.first->second.srv;
+    }
+
+    // Terrain layer texture: uploaded through the terrain's provider into the terrain-owned
+    // texture cache (released by clear_terrain()/set_terrain()/release_scene()). Missing or empty
+    // names return null; the caller substitutes white_srv.
+    ID3D11ShaderResourceView* resolve_terrain_texture(const std::string& name, const TextureProvider& prov) {
+        const std::string trimmed = trim_ascii(name);
+        if (trimmed.empty()) return nullptr;
+        const std::string key = lower_ascii(trimmed);
+        auto it = terrain_textures.find(key);
+        if (it != terrain_textures.end()) return it->second.srv;
+        TexEntry entry{};
+        std::vector<std::uint8_t> bytes;
+        if (prov) {
+            try {
+                bytes = prov(trimmed);
+            } catch (...) {
+                bytes.clear();
+            }
+        }
+        if (!bytes.empty() && create_texture_from_dds(bytes, &entry.tex, &entry.srv)) {
+            const std::string dbgName = std::string("Terrain:") + trimmed;
+            const UINT dbgLen = static_cast<UINT>(std::min<std::size_t>(dbgName.size(), 200));
+            entry.tex->SetPrivateData(WKPDID_D3DDebugObjectName, dbgLen, dbgName.c_str());
+            entry.srv->SetPrivateData(WKPDID_D3DDebugObjectName, dbgLen, dbgName.c_str());
+        } else {
+            entry.tex = nullptr;
+            entry.srv = nullptr;
+        }
+        auto inserted = terrain_textures.emplace(key, entry);
         return inserted.first->second.srv;
     }
 
@@ -1882,6 +2137,8 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
     ID3DBlob* mesh_ps_blob = nullptr;
     ID3DBlob* grid_vs_blob = nullptr;
     ID3DBlob* grid_ps_blob = nullptr;
+    ID3DBlob* terrain_vs_blob = nullptr;
+    ID3DBlob* terrain_ps_blob = nullptr;
     ID3DBlob* fx_vs_blob = nullptr;
     ID3DBlob* fx_ps_blob = nullptr;
     ID3DBlob* game_sprite_vs_blob = nullptr;
@@ -1890,6 +2147,8 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         safe_release(mesh_ps_blob);
         safe_release(grid_vs_blob);
         safe_release(grid_ps_blob);
+        safe_release(terrain_vs_blob);
+        safe_release(terrain_ps_blob);
         safe_release(fx_vs_blob);
         safe_release(fx_ps_blob);
         safe_release(game_sprite_vs_blob);
@@ -1907,6 +2166,10 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         if (!compile_shader(kMeshPS, "PSMain", "ps_5_0", &mesh_ps_blob, err)) return fail_blobs("mesh PS: " + err);
         if (!compile_shader(kGridVS, "VSMain", "vs_5_0", &grid_vs_blob, err)) return fail_blobs("grid VS: " + err);
         if (!compile_shader(kGridPS, "PSMain", "ps_5_0", &grid_ps_blob, err)) return fail_blobs("grid PS: " + err);
+        if (!compile_shader(kTerrainVS, "VSMain", "vs_5_0", &terrain_vs_blob, err))
+            return fail_blobs("terrain VS: " + err);
+        if (!compile_shader(kTerrainPS, "PSMain", "ps_5_0", &terrain_ps_blob, err))
+            return fail_blobs("terrain PS: " + err);
 
         HRESULT hr = device->CreateVertexShader(mesh_vs_blob->GetBufferPointer(), mesh_vs_blob->GetBufferSize(),
                                                 nullptr, &m.mesh_vs);
@@ -1920,6 +2183,12 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         hr = device->CreatePixelShader(grid_ps_blob->GetBufferPointer(), grid_ps_blob->GetBufferSize(), nullptr,
                                        &m.grid_ps);
         if (FAILED(hr)) return fail_blobs(hr_string("CreatePixelShader(grid)", hr));
+        hr = device->CreateVertexShader(terrain_vs_blob->GetBufferPointer(), terrain_vs_blob->GetBufferSize(),
+                                        nullptr, &m.terrain_vs);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreateVertexShader(terrain)", hr));
+        hr = device->CreatePixelShader(terrain_ps_blob->GetBufferPointer(), terrain_ps_blob->GetBufferSize(),
+                                       nullptr, &m.terrain_ps);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreatePixelShader(terrain)", hr));
 
         const D3D11_INPUT_ELEMENT_DESC mesh_elems[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
@@ -1937,6 +2206,16 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         hr = device->CreateInputLayout(grid_elems, 2, grid_vs_blob->GetBufferPointer(), grid_vs_blob->GetBufferSize(),
                                        &m.grid_layout);
         if (FAILED(hr)) return fail_blobs(hr_string("CreateInputLayout(grid)", hr));
+
+        // Layered terrain vertex layout: pos3 / nrm3 / weights4 = 40 bytes.
+        const D3D11_INPUT_ELEMENT_DESC terrain_elems[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        hr = device->CreateInputLayout(terrain_elems, 3, terrain_vs_blob->GetBufferPointer(),
+                                       terrain_vs_blob->GetBufferSize(), &m.terrain_layout);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreateInputLayout(terrain)", hr));
 
         // --- FX (particles / EFF mesh cards / decals) pipeline --------------------------------
         if (!compile_shader(kFxVS, "VSMain", "vs_5_0", &fx_vs_blob, err)) return fail_blobs("fx VS: " + err);
@@ -1980,6 +2259,9 @@ bool MeshRenderer::init(ID3D11Device* device, ID3D11DeviceContext* context) {
         bd.ByteWidth = sizeof(FxCB);
         hr = device->CreateBuffer(&bd, nullptr, &m.fx_cb);
         if (FAILED(hr)) return fail_blobs(hr_string("CreateBuffer(fx_cb)", hr));
+        bd.ByteWidth = sizeof(TerrainCB);
+        hr = device->CreateBuffer(&bd, nullptr, &m.terrain_cb);
+        if (FAILED(hr)) return fail_blobs(hr_string("CreateBuffer(terrain_cb)", hr));
     }
 
     // --- Rasterizer states (no backface culling, two-sided) -----------------------------------
@@ -2168,11 +2450,10 @@ bool MeshRenderer::set_scene(const Msh* msh, const Skn* skn, const Ani* ani, int
             mx[i] = 100.0f;
         }
     }
-    m.bounds_min = {mn[0], mn[1], mn[2]};
-    m.bounds_max = {mx[0], mx[1], mx[2]};
-    m.center = {(mn[0] + mx[0]) * 0.5f, (mn[1] + mx[1]) * 0.5f, (mn[2] + mx[2]) * 0.5f};
-    m.raw_extent = std::max({1e-3f, mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]});
-    m.norm_scale = kNormalizedExtent / m.raw_extent;
+    m.mesh_bounds_min = {mn[0], mn[1], mn[2]};
+    m.mesh_bounds_max = {mx[0], mx[1], mx[2]};
+    m.has_mesh_bounds = true;
+    m.recompute_bounds(); // terrain was cleared by release_scene(), so mesh bounds only
 
     // --- Materials (resolved once from SKN; the SKN itself is not retained) ------------------
     const std::vector<MeshMaterial> materials = resolve_materials(*m.msh, skn);
@@ -2282,6 +2563,132 @@ bool MeshRenderer::set_scene(const Msh* msh, const Skn* skn, const Ani* ani, int
     m.vertices_dirty = true;
     set_frame(0.0f);
     return true;
+}
+
+bool MeshRenderer::set_terrain(const std::vector<TerrainBatch>& batches, TextureProvider provider) {
+    Impl& m = *impl_;
+    if (!m.initialized) {
+        m.error = "MeshRenderer::set_terrain: init() not called";
+        return false;
+    }
+    m.release_terrain();
+    m.error.clear();
+
+    bool any_renderable = false;
+    bool any_bounds = false;
+    float mn[3] = {0.0f, 0.0f, 0.0f};
+    float mx[3] = {0.0f, 0.0f, 0.0f};
+
+    const auto fail = [&](const std::string& msg) {
+        m.release_terrain();
+        m.has_scene = (m.msh != nullptr);
+        m.recompute_bounds();
+        if (m.device != nullptr) m.build_grid();
+        m.error = msg;
+        return false;
+    };
+
+    for (const TerrainBatch& tb : batches) {
+        const std::size_t vn = tb.vertices.size();
+        if (vn == 0 || vn > 0xFFFFFFFFull) continue;
+
+        // Use source indices (dropping out-of-range triangles), or sequential triangles when the
+        // batch provides no index list.
+        std::vector<std::uint32_t> indices;
+        if (!tb.indices.empty()) {
+            indices.reserve(tb.indices.size());
+            for (std::size_t i = 0; i + 2 < tb.indices.size(); i += 3) {
+                const std::uint32_t a = tb.indices[i], b = tb.indices[i + 1], c = tb.indices[i + 2];
+                if (a < vn && b < vn && c < vn) {
+                    indices.push_back(a);
+                    indices.push_back(b);
+                    indices.push_back(c);
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i + 2 < vn; i += 3) {
+                indices.push_back(static_cast<std::uint32_t>(i));
+                indices.push_back(static_cast<std::uint32_t>(i + 1));
+                indices.push_back(static_cast<std::uint32_t>(i + 2));
+            }
+        }
+        if (indices.empty()) continue;
+
+        Impl::GpuTerrainBatch g{};
+        g.vertex_count = static_cast<UINT>(vn);
+        g.index_count = static_cast<UINT>(indices.size());
+
+        D3D11_BUFFER_DESC vbd{};
+        vbd.ByteWidth = static_cast<UINT>(vn * sizeof(TerrainVertex));
+        vbd.Usage = D3D11_USAGE_IMMUTABLE;
+        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA vsd{};
+        vsd.pSysMem = tb.vertices.data();
+        HRESULT hr = m.device->CreateBuffer(&vbd, &vsd, &g.vb);
+        if (FAILED(hr)) {
+            safe_release(g.vb);
+            return fail(hr_string("CreateBuffer(terrain vertex)", hr));
+        }
+
+        D3D11_BUFFER_DESC ibd{};
+        ibd.ByteWidth = static_cast<UINT>(indices.size() * sizeof(std::uint32_t));
+        ibd.Usage = D3D11_USAGE_IMMUTABLE;
+        ibd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA isd{};
+        isd.pSysMem = indices.data();
+        hr = m.device->CreateBuffer(&ibd, &isd, &g.ib);
+        if (FAILED(hr)) {
+            safe_release(g.vb);
+            safe_release(g.ib);
+            return fail(hr_string("CreateBuffer(terrain index)", hr));
+        }
+
+        for (int k = 0; k < 4; ++k) {
+            g.distances[k] = tb.distances[static_cast<std::size_t>(k)];
+            g.rotations[k] = tb.rotations[static_cast<std::size_t>(k)];
+            g.srvs[static_cast<std::size_t>(k)] =
+                m.resolve_terrain_texture(tb.textures[static_cast<std::size_t>(k)], provider);
+        }
+
+        for (const TerrainVertex& v : tb.vertices) {
+            const float x = v.pos[0], y = v.pos[1], z = v.pos[2];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+            if (!any_bounds) {
+                mn[0] = mx[0] = x;
+                mn[1] = mx[1] = y;
+                mn[2] = mx[2] = z;
+                any_bounds = true;
+            } else {
+                mn[0] = std::min(mn[0], x);
+                mn[1] = std::min(mn[1], y);
+                mn[2] = std::min(mn[2], z);
+                mx[0] = std::max(mx[0], x);
+                mx[1] = std::max(mx[1], y);
+                mx[2] = std::max(mx[2], z);
+            }
+        }
+
+        m.terrain_batches.push_back(g);
+        any_renderable = true;
+    }
+
+    if (any_bounds) {
+        m.has_terrain_bounds = true;
+        m.terrain_bounds_min = {mn[0], mn[1], mn[2]};
+        m.terrain_bounds_max = {mx[0], mx[1], mx[2]};
+    }
+    m.has_scene = (m.msh != nullptr) || any_renderable;
+    m.recompute_bounds();
+    m.build_grid();
+    return true;
+}
+
+void MeshRenderer::clear_terrain() {
+    Impl& m = *impl_;
+    m.release_terrain();
+    m.has_scene = (m.msh != nullptr);
+    m.recompute_bounds();
+    if (m.initialized && m.device != nullptr) m.build_grid();
 }
 
 void MeshRenderer::set_frame(float frame) {
@@ -2508,6 +2915,50 @@ void MeshRenderer::render(const Camera& camera) {
     // --- Pass 1: opaque + alpha-test meshes (depth write on, blending off) -------------------
     for (const Impl::GpuMesh& g : m.meshes) {
         if (g.alpha_mode != 2) draw_mesh(g);
+    }
+
+    // --- Pass 1b: optional layered terrain (opaque, lit, depth write on) ---------------------
+    if (!m.terrain_batches.empty() && m.terrain_vs != nullptr && m.terrain_ps != nullptr &&
+        m.terrain_layout != nullptr && m.terrain_cb != nullptr) {
+        ctx->IASetInputLayout(m.terrain_layout);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(m.terrain_vs, nullptr, 0);
+        ctx->PSSetShader(m.terrain_ps, nullptr, 0);
+        ID3D11Buffer* tcb[1] = {m.terrain_cb};
+        ctx->PSSetConstantBuffers(1, 1, tcb);
+        ctx->PSSetSamplers(0, 1, &m.sampler);
+        for (const Impl::GpuTerrainBatch& tb : m.terrain_batches) {
+            TerrainCB data{};
+            for (int k = 0; k < 4; ++k) {
+                data.distances[k] = tb.distances[k];
+                data.rotations[k] = tb.rotations[k];
+            }
+            ctx->UpdateSubresource(m.terrain_cb, 0, nullptr, &data, 0, 0);
+            ID3D11Buffer* vb = tb.vb;
+            const UINT stride = sizeof(TerrainVertex);
+            const UINT offset = 0;
+            ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+            ctx->IASetIndexBuffer(tb.ib, DXGI_FORMAT_R32_UINT, 0);
+            ID3D11ShaderResourceView* srvs[4] = {
+                tb.srvs[0] != nullptr ? tb.srvs[0] : m.white_srv,
+                tb.srvs[1] != nullptr ? tb.srvs[1] : m.white_srv,
+                tb.srvs[2] != nullptr ? tb.srvs[2] : m.white_srv,
+                tb.srvs[3] != nullptr ? tb.srvs[3] : m.white_srv,
+            };
+            ctx->PSSetShaderResources(0, 4, srvs);
+            ctx->DrawIndexed(tb.index_count, 0, 0);
+        }
+        // Restore the mesh pipeline bindings before grid / alpha-blended mesh / FX passes.
+        ID3D11Buffer* mesh_cbs[2] = {m.frame_cb, m.material_cb};
+        ctx->VSSetConstantBuffers(0, 2, mesh_cbs);
+        ctx->PSSetConstantBuffers(0, 2, mesh_cbs);
+        ctx->IASetInputLayout(m.mesh_layout);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(m.mesh_vs, nullptr, 0);
+        ctx->PSSetShader(m.mesh_ps, nullptr, 0);
+        ctx->PSSetSamplers(0, 1, &m.sampler);
+        ID3D11ShaderResourceView* null_srvs[4] = {nullptr, nullptr, nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 4, null_srvs);
     }
 
     // --- Optional floor grid + axes (after opaque, alpha blended, depth write off) -----------

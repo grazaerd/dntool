@@ -54,6 +54,11 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
   - `.ui` files (Eternity Engine UI File 0.3) open in a Preview/Structure viewer with a design-space render
     of dialog textures, template sprites, text from `uistring.xml`, and the full parsed dialog/template/control
     dump.
+- **EtWorld map/grid viewer**
+  - `mapdata\Infomation` or any `mapdata\grid\<grid>\GridInfo.ini` opens in a Preview/Structure viewer:
+    4-layer textured terrain blocks, static SKN/MSH props placed with the client transform, water planes and
+    a filterable grid picker across all 1,069 client grids; Structure lists terrain, props, event areas,
+    sound, decals and triggers. Camera matches the 3D viewer (orbit/look/pan/zoom/WASD/QE/F reset).
 - **Optional profiling**
   - Optional [Tracy](https://github.com/wolfpld/tracy) instrumentation (`-DDNTOOLS_ENABLE_TRACY=ON`, off by
     default) with frame marks and zones around the UI panels, file loading, 3D/effect rendering and `.ui`/DNT
@@ -133,6 +138,7 @@ Viewers open automatically from the Files panel by extension:
 | `.msh`, `.skn` | 3D mesh and animation viewer (`.skn` uses its sibling `.msh`) |
 | `.act` | Playable ACT viewer (3D viewport + action list), or text dump when not playable |
 | `.ui` | UI layout viewer (Preview/Structure tabs) |
+| `mapdata\Infomation`, `*GridInfo.ini` | EtWorld map/grid viewer (Preview/Structure tabs) |
 | `.ani`, `.eff`, `.ptc`, `.skn` (no sibling `.msh`) | Text summary |
 | `.xml`, `.lua`, `.txt`, `.ini`, `.dmv` and similar | Text viewer |
 | `.dat` shader packs | SHD0/SHD1 shader summary and extracted entry list |

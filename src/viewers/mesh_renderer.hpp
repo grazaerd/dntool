@@ -78,6 +78,21 @@ using TextureProvider = std::function<std::vector<std::uint8_t>(const std::strin
 // of the built-in approximation HLSL.
 using ShaderPackProvider = std::function<std::vector<std::uint8_t>(const std::string& shader_pack_name)>;
 
+// Layered terrain vertex/batch for the optional terrain pass. Positions/normals are in the same
+// raw model space as MSH vertices (bounds normalization already applied by the renderer).
+struct TerrainVertex {
+    float pos[3]{};
+    float nrm[3]{};
+    float weights[4]{}; // up to 4 layer weights (already normalized; PS can normalize if needed)
+};
+struct TerrainBatch {
+    std::vector<TerrainVertex> vertices;
+    std::vector<std::uint32_t> indices;
+    std::array<std::string, 4> textures; // DDS names, empty = white
+    std::array<float, 4> distances{500.0f, 500.0f, 500.0f, 500.0f}; // world units per UV repeat
+    std::array<float, 4> rotations{}; // degrees (optional, 0 default)
+};
+
 // Orbit camera in normalized model space (model center at origin, extent ~60 units).
 struct Camera {
     float yaw = 45.0f;       // degrees, rotation around world Y first
@@ -121,6 +136,16 @@ public:
     // empty (no textures).  Returns false and fills last_error() on failure (e.g. not init'd).
     bool set_scene(const Msh* msh, const Skn* skn, const Ani* ani, int animIndex,
                    TextureProvider provider);
+
+    // Replaces the optional static terrain pass (rendered opaque/lit in the same offscreen target,
+    // camera and bounds normalization as the mesh scene). Caller calls set_scene(...) for
+    // props/objects first, then set_terrain(...) so terrain uploads textures through the provider
+    // and extends bounds to include terrain vertices. set_scene()/release_scene() clear the
+    // terrain pass too. May also be called with no mesh scene: terrain-only rendering is
+    // supported and has_scene() stays true while either scene or terrain exists.
+    bool set_terrain(const std::vector<TerrainBatch>& batches, TextureProvider provider);
+    // Removes the terrain pass, its GPU buffers/textures and its contribution to the bounds.
+    void clear_terrain();
 
     // Samples the animation on the CPU (compute_skin_matrices + deform_all) for fractional
     // frame `frame`; static scenes just copy the rest pose.  Vertex buffers are re-uploaded on

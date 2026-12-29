@@ -464,7 +464,23 @@ void DntApp::clearViewer() {
     m_meshActInfo.clear();
     m_meshDir.clear();
     m_meshFxSeek = true;
-    if (m_meshRendererInit) m_meshRenderer.set_action_effects(nullptr);
+    m_etWorld.reset();
+    m_etWorldScene = dnt::viewers::EtWorldScene{};
+    m_etWorldGrids.clear();
+    m_etWorldPath.clear();
+    m_etWorldGrid.clear();
+    m_etWorldSummary.clear();
+    m_etWorldGridFilter[0] = 0;
+    m_etWorldPreview = true;
+    m_etWorldShowTerrain = true;
+    m_etWorldShowProps = true;
+    m_etWorldShowWater = true;
+    m_etWorldSceneDirty = true;
+    m_etWorldCameraNeedsReset = true;
+    if (m_meshRendererInit) {
+        m_meshRenderer.set_action_effects(nullptr);
+        m_meshRenderer.clear_terrain();
+    }
     m_kind = ViewerKind::None;
     m_currentPath.clear();
     m_currentName.clear();
@@ -495,8 +511,17 @@ void DntApp::selectFile(const EntryRef& ref, const std::string& fullPath) {
     const std::size_t originalSize = bytes.size();
 
     const std::string ext = extensionLower(fullPath);
+    const std::string baseLower = lowerAscii(m_currentName);
     const auto t0 = std::chrono::steady_clock::now();
-    if (ext == "dnt" || ext == "ext") {
+    if (baseLower == "infomation" || baseLower == "gridinfo.ini") {
+        if (openEtWorld(bytes, fullPath)) {
+            m_kind = ViewerKind::EtWorld;
+        } else {
+            m_textView.set_text("EtWorld load error (" + m_currentName + "): " + m_viewerError);
+            m_kind = ViewerKind::Text;
+            dntui::app_log().error("EtWorld load error: %s: %s", m_currentName.c_str(), m_viewerError.c_str());
+        }
+    } else if (ext == "dnt" || ext == "ext") {
         if (openDnt(bytes, ext == "ext", m_currentName)) {
             m_kind = ViewerKind::Dnt;
         } else {
@@ -1586,6 +1611,363 @@ void DntApp::drawUiViewer() {
 
     dl->PopClipRect();
     ImGui::EndChild();
+}
+
+// ---------------------------------------------------------------------------
+// EtWorld viewer (mapdata\Infomation / gridinfo.ini + sector terrain/props)
+// ---------------------------------------------------------------------------
+
+void DntApp::enumerateEtWorldGrids(const std::string& worldFolder) {
+    m_etWorldGrids.clear();
+    const std::string w = dnt::viewers::etworld_normalize_folder(worldFolder);
+    if (w.empty()) return;
+    const std::string prefix = w + "\\Grid\\";
+    const std::string prefixLow = lowerAscii(prefix);
+    const auto entries = m_workspace.listPrefix(prefix);
+    const std::string suffix = "\\gridinfo.ini";
+    for (const auto& kv : entries) {
+        const std::string low = lowerAscii(kv.first);
+        if (low.size() <= suffix.size() || low.compare(low.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        if (low.compare(0, prefixLow.size(), prefixLow) != 0) continue;
+        const std::string rel = kv.first.substr(prefix.size(), kv.first.size() - prefix.size() - suffix.size());
+        if (!rel.empty()) m_etWorldGrids.push_back(rel);
+    }
+    std::sort(m_etWorldGrids.begin(), m_etWorldGrids.end(), [](const std::string& a, const std::string& b) {
+        return lowerAscii(a) < lowerAscii(b);
+    });
+    m_etWorldGrids.erase(std::unique(m_etWorldGrids.begin(), m_etWorldGrids.end()), m_etWorldGrids.end());
+}
+
+bool DntApp::openEtWorld(std::vector<std::uint8_t>&, const std::string& fullPath) {
+    m_viewerError.clear();
+    const std::string baseLow = lowerAscii(baseNameOf(fullPath));
+    std::string worldFolder, gridName;
+    if (baseLow == "infomation") {
+        const std::size_t slash = fullPath.rfind('\\');
+        worldFolder = slash == std::string::npos ? std::string() : fullPath.substr(0, slash);
+        enumerateEtWorldGrids(worldFolder);
+        if (m_etWorldGrids.empty()) {
+            m_viewerError = "no grids (mapdata\\Grid\\*\\GridInfo.ini) found under " + worldFolder;
+            return false;
+        }
+        for (const std::string& g : m_etWorldGrids) {
+            if (lowerAscii(g) == "1-1a") {
+                gridName = g;
+                break;
+            }
+        }
+        if (gridName.empty()) gridName = m_etWorldGrids.front();
+    } else {
+        if (!dnt::viewers::etworld_split_grid_info_path(fullPath, worldFolder, gridName)) {
+            m_viewerError = "not a mapdata\\Grid\\<grid>\\GridInfo.ini path";
+            return false;
+        }
+        enumerateEtWorldGrids(worldFolder);
+        if (std::find(m_etWorldGrids.begin(), m_etWorldGrids.end(), gridName) == m_etWorldGrids.end()) {
+            m_etWorldGrids.push_back(gridName);
+            std::sort(m_etWorldGrids.begin(), m_etWorldGrids.end(), [](const std::string& a, const std::string& b) {
+                return lowerAscii(a) < lowerAscii(b);
+            });
+        }
+    }
+    m_etWorldPath = fullPath;
+    m_etWorldPreview = true;
+    m_etWorldGridFilter[0] = 0;
+    m_etWorldShowTerrain = true;
+    m_etWorldShowProps = true;
+    m_etWorldShowWater = true;
+    return loadEtWorldGrid(gridName);
+}
+
+void DntApp::resetEtWorldCamera() {
+    dnt::viewers::MeshRenderer::reset_camera(m_meshCam);
+    // 30% closer than the previous 175-unit world framing (zoom in by 30%).
+    m_meshCam.distance = 122.5f;
+    m_meshCam.pitch = -35.0f;
+}
+
+bool DntApp::loadEtWorldGrid(const std::string& gridName) {
+    if (m_workspace.empty()) {
+        m_viewerError = "no PAK loaded";
+        return false;
+    }
+    const std::string baseLow = lowerAscii(baseNameOf(m_etWorldPath));
+    std::string worldFolder;
+    if (baseLow == "infomation") {
+        const std::size_t slash = m_etWorldPath.rfind('\\');
+        worldFolder = slash == std::string::npos ? std::string() : m_etWorldPath.substr(0, slash);
+    } else {
+        std::string g;
+        if (!dnt::viewers::etworld_split_grid_info_path(m_etWorldPath, worldFolder, g)) {
+            m_viewerError = "cannot determine world folder from " + m_etWorldPath;
+            return false;
+        }
+    }
+    dnt::viewers::EtWorldProvider provider = [this](const std::string& path) -> std::vector<std::uint8_t> {
+        EntryRef ref = m_workspace.findIgnoreCase(path);
+        if (ref.pak < 0) return {};
+        std::vector<std::uint8_t> b;
+        if (!m_workspace.read(ref, b)) return {};
+        return b;
+    };
+    dnt::viewers::EtWorld world;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!dnt::viewers::load_etworld_grid(worldFolder, gridName, provider, world, &err)) {
+        m_viewerError = err;
+        return false;
+    }
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    m_etWorld = std::move(world);
+    m_etWorldGrid = gridName;
+    m_etWorldSceneDirty = true;
+    m_etWorldCameraNeedsReset = true;
+    m_textView.set_text(dnt::viewers::build_etworld_text(*m_etWorld, gridName));
+    m_etWorldSummary = "loading...";
+    dntui::app_log().info("EtWorld grid %s: %ux%u sectors, %u x %u units, tile %u (%lld ms, %zu warnings)",
+                          gridName.c_str(), m_etWorld->grid.grid_x, m_etWorld->grid.grid_y, m_etWorld->grid.grid_width,
+                          m_etWorld->grid.grid_height, m_etWorld->grid.tile_size, ms, m_etWorld->warnings.size());
+    return true;
+}
+
+void DntApp::rebuildEtWorldScene() {
+    if (!m_etWorld) return;
+    if (!m_meshRendererInit) {
+        m_meshRendererInit = m_meshRenderer.init(m_device, m_context);
+        if (!m_meshRendererInit) {
+            dntui::app_log().error("EtWorld renderer init failed: %s", m_meshRenderer.last_error().c_str());
+            return;
+        }
+    }
+    const std::string baseLow = lowerAscii(baseNameOf(m_etWorldPath));
+    std::string worldFolder;
+    if (baseLow == "infomation") {
+        const std::size_t slash = m_etWorldPath.rfind('\\');
+        worldFolder = slash == std::string::npos ? std::string() : m_etWorldPath.substr(0, slash);
+    } else {
+        std::string g;
+        dnt::viewers::etworld_split_grid_info_path(m_etWorldPath, worldFolder, g);
+    }
+    worldFolder = dnt::viewers::etworld_normalize_folder(worldFolder);
+    const auto read_path = [this](const std::string& path) -> std::vector<std::uint8_t> {
+        EntryRef ref = m_workspace.findIgnoreCase(path);
+        if (ref.pak < 0) return {};
+        std::vector<std::uint8_t> b;
+        if (!m_workspace.read(ref, b)) return {};
+        return b;
+    };
+    const auto resolve_asset = [this](const std::string& name, const std::string& prefer_dir) -> std::string {
+        std::string clean = name;
+        while (!clean.empty() && (clean.back() == ' ' || clean.back() == '\t' || clean.back() == '\r' || clean.back() == '\n')) {
+            clean.pop_back();
+        }
+        for (char& c : clean) {
+            if (c == '/') c = '\\';
+        }
+        if (clean.empty()) return {};
+        if (!prefer_dir.empty()) {
+            const std::string exact = dnt::viewers::etworld_normalize_folder(prefer_dir) + "\\" + clean;
+            EntryRef ref = m_workspace.findIgnoreCase(exact);
+            if (ref.pak >= 0) {
+                if (const pak::Entry* e = m_workspace.entry(ref)) return e->fullPath;
+            }
+        }
+        const EntryRef ref = m_workspace.findAsset(clean, prefer_dir);
+        if (ref.pak >= 0) {
+            if (const pak::Entry* e = m_workspace.entry(ref)) return e->fullPath;
+        }
+        return {};
+    };
+    dnt::viewers::EtWorldSceneOptions opts;
+    opts.terrain = m_etWorldShowTerrain;
+    opts.props = m_etWorldShowProps;
+    opts.water = m_etWorldShowWater;
+    dnt::viewers::EtWorldScene scene;
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!dnt::viewers::build_etworld_scene(*m_etWorld, opts, read_path, resolve_asset, scene, &err)) {
+        dntui::app_log().error("EtWorld scene build failed: %s", err.c_str());
+        return;
+    }
+    m_etWorldScene = std::move(scene);
+    const auto texProvider = [this](const std::string& raw) -> std::vector<std::uint8_t> {
+        std::string name = raw;
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\r' || name.back() == '\n')) {
+            name.pop_back();
+        }
+        const std::string key = lowerAscii(name);
+        auto it = m_etWorldScene.textures.find(key);
+        if (it != m_etWorldScene.textures.end()) return it->second;
+        return {};
+    };
+    if (!m_meshRenderer.set_scene(&m_etWorldScene.msh, &m_etWorldScene.skn, nullptr, -1, texProvider)) {
+        dntui::app_log().error("EtWorld renderer scene failed: %s", m_meshRenderer.last_error().c_str());
+    }
+    if (!m_meshRenderer.set_terrain(m_etWorldScene.terrain, texProvider)) {
+        dntui::app_log().error("EtWorld renderer terrain failed: %s", m_meshRenderer.last_error().c_str());
+    }
+    // MeshRenderer copies the scene and uploads terrain/textures synchronously; release the CPU
+    // staging copies so large maps (sainthaven: 1,478 props, 256 terrain blocks) don't keep both.
+    m_etWorldScene.msh = dnt::viewers::Msh{};
+    m_etWorldScene.skn = dnt::viewers::Skn{};
+    std::vector<dnt::viewers::TerrainBatch>().swap(m_etWorldScene.terrain);
+    std::unordered_map<std::string, std::vector<std::uint8_t>>().swap(m_etWorldScene.textures);
+    m_meshRenderer.set_wireframe(m_meshWire);
+    m_meshRenderer.set_show_grid(m_meshGrid);
+    m_meshRenderer.set_background(m_meshBg[0], m_meshBg[1], m_meshBg[2]);
+    if (m_etWorldCameraNeedsReset) {
+        resetEtWorldCamera();
+        m_etWorldCameraNeedsReset = false;
+    }
+    m_etWorldSceneDirty = false;
+    const auto& st = m_etWorldScene.stats;
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "%s | %ux%u sectors, %u x %u units | terrain %d blocks / %d tris | props %d/%d (missing %d, failed %d) | water %d | textures %d/%d",
+                  m_etWorldGrid.c_str(), m_etWorld->grid.grid_x, m_etWorld->grid.grid_y, m_etWorld->grid.grid_width,
+                  m_etWorld->grid.grid_height, st.terrain_blocks, st.terrain_triangles, st.props_loaded, st.props_total,
+                  st.props_missing_asset, st.props_failed, st.water_planes, st.textures_resolved,
+                  st.textures_resolved + st.textures_missing);
+    m_etWorldSummary = buf;
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    dntui::app_log().info("EtWorld scene: %d terrain blocks (%d verts), %d/%d props, water %d, textures %d/%d, %lld ms",
+                          st.terrain_blocks, st.terrain_vertices, st.props_loaded, st.props_total, st.water_planes,
+                          st.textures_resolved, st.textures_resolved + st.textures_missing, ms);
+}
+
+void DntApp::drawEtWorldCanvas() {
+    if (!m_meshRendererInit) {
+        ImGui::TextUnformatted("DX11 mesh renderer unavailable");
+        return;
+    }
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const int w = std::max(64, static_cast<int>(avail.x));
+    const int h = std::max(64, static_cast<int>(avail.y));
+    if (!m_meshRenderer.resize(w, h)) {
+        ImGui::TextUnformatted(("MeshRenderer resize failed: " + m_meshRenderer.last_error()).c_str());
+        return;
+    }
+    m_meshRenderer.set_wireframe(m_meshWire);
+    m_meshRenderer.set_show_grid(m_meshGrid);
+    m_meshRenderer.set_background(m_meshBg[0], m_meshBg[1], m_meshBg[2]);
+    m_meshRenderer.render(m_meshCam);
+
+    const auto wallNow = std::chrono::steady_clock::now();
+    double wallDelta = 0.0;
+    if (m_viewerWallTimeValid) wallDelta = std::chrono::duration<double>(wallNow - m_viewerLastWallTime).count();
+    m_viewerLastWallTime = wallNow;
+    m_viewerWallTimeValid = true;
+    if (!(wallDelta > 0.0)) wallDelta = 0.0;
+
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 sz(static_cast<float>(w), static_cast<float>(h));
+    ImGui::GetWindowDrawList()->AddImage(
+        static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(m_meshRenderer.color_srv())), p,
+        ImVec2(p.x + sz.x, p.y + sz.y));
+    ImGui::SetCursorScreenPos(p);
+    ImGui::InvisibleButton("##etworld_canvas", sz,
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight |
+                               ImGuiButtonFlags_MouseButtonMiddle);
+    ImGuiIO& io = ImGui::GetIO();
+    const bool canvasHovered = ImGui::IsItemHovered();
+    const bool canvasActive = ImGui::IsItemActive();
+    if (canvasHovered && io.MouseWheel != 0.0f) dnt::viewers::MeshRenderer::zoom_camera(m_meshCam, io.MouseWheel);
+    if (canvasActive) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            dnt::viewers::MeshRenderer::look_camera(m_meshCam, io.MouseDelta.x, io.MouseDelta.y);
+        } else if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            dnt::viewers::MeshRenderer::orbit_camera(m_meshCam, io.MouseDelta.x, io.MouseDelta.y);
+        } else if (ImGui::IsMouseDown(ImGuiMouseButton_Middle)) {
+            dnt::viewers::MeshRenderer::pan_camera(m_meshCam, io.MouseDelta.x, io.MouseDelta.y);
+        }
+    }
+    const bool popupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if ((canvasHovered || canvasActive) && !io.WantTextInput && !popupOpen) {
+        float fwd = 0.0f, right = 0.0f, up = 0.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_W)) fwd += 1.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_S)) fwd -= 1.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_D)) right += 1.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_A)) right -= 1.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_E) || ImGui::IsKeyDown(ImGuiKey_Space)) up += 1.0f;
+        if (ImGui::IsKeyDown(ImGuiKey_Q) || ImGui::IsKeyDown(ImGuiKey_LeftCtrl)) up -= 1.0f;
+        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) resetEtWorldCamera();
+        if (fwd != 0.0f || right != 0.0f || up != 0.0f) {
+            const float moveDt = static_cast<float>(std::min(wallDelta, 0.25));
+            const float speed = 60.0f * moveDt * (io.KeyShift ? 3.0f : 1.0f);
+            dnt::viewers::MeshRenderer::move_camera(m_meshCam, fwd, right, up, speed);
+        }
+    }
+    if (!m_meshRenderer.last_error().empty()) ImGui::TextUnformatted(m_meshRenderer.last_error().c_str());
+}
+
+void DntApp::drawEtWorldViewer() {
+    DNTOOLS_TRACY_ZONE_N("UI.drawEtWorldViewer");
+    if (!m_etWorld) return;
+    dntui::push_ui_font();
+    if (ImGui::RadioButton("Preview", m_etWorldPreview)) {
+        m_etWorldPreview = true;
+        m_etWorldSceneDirty = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Structure", !m_etWorldPreview)) m_etWorldPreview = false;
+    ImGui::SameLine();
+    ImGui::TextDisabled("| Grid");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240.0f);
+    if (ImGui::BeginCombo("##etworld_grid_combo", m_etWorldGrid.c_str())) {
+        ImGui::InputTextWithHint("##etworld_grid_filter", "Filter grids...", m_etWorldGridFilter, sizeof(m_etWorldGridFilter));
+        if (ImGui::SmallButton("Clear filter")) m_etWorldGridFilter[0] = 0;
+        ImGui::SameLine();
+        ImGui::TextDisabled("%zu grids", m_etWorldGrids.size());
+        ImGui::BeginChild("##etworld_grid_list", ImVec2(320.0f, 320.0f), false);
+        const std::string filter = lowerAscii(m_etWorldGridFilter);
+        std::string pick;
+        for (const std::string& g : m_etWorldGrids) {
+            if (!filter.empty() && lowerAscii(g).find(filter) == std::string::npos) continue;
+            const bool sel = (g == m_etWorldGrid);
+            if (ImGui::Selectable(g.c_str(), sel)) pick = g;
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        if (!pick.empty()) {
+            if (loadEtWorldGrid(pick)) ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndChild();
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grid under mapdata\\Grid (select Infomation or a GridInfo.ini file)");
+    if (m_etWorldPreview) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("|");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Terrain", &m_etWorldShowTerrain)) m_etWorldSceneDirty = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Props", &m_etWorldShowProps)) m_etWorldSceneDirty = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Water", &m_etWorldShowWater)) m_etWorldSceneDirty = true;
+        ImGui::SameLine();
+        ImGui::Checkbox("Wire", &m_meshWire);
+        ImGui::SameLine();
+        ImGui::Checkbox("Grid", &m_meshGrid);
+        ImGui::SameLine();
+        if (ImGui::Button("Reset view")) resetEtWorldCamera();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100.0f);
+        ImGui::ColorEdit3("BG", m_meshBg, ImGuiColorEditFlags_NoInputs);
+    }
+    dntui::pop_font();
+    if (!m_etWorldSummary.empty()) {
+        dntui::push_ui_font();
+        ImGui::TextWrapped("%s", m_etWorldSummary.c_str());
+        dntui::pop_font();
+    }
+    ImGui::Separator();
+
+    if (!m_etWorldPreview) {
+        m_textView.draw("##etworld_structure", ImGui::GetContentRegionAvail());
+        return;
+    }
+    if (m_etWorldSceneDirty) rebuildEtWorldScene();
+    drawEtWorldCanvas();
 }
 
 // ---------------------------------------------------------------------------
@@ -3563,7 +3945,7 @@ void DntApp::drawViewerPanel() {
 
     // Rendered/decoded viewers can switch to a raw hex+ASCII inspection of the file.
     const bool canBinary = m_kind == ViewerKind::Dnt || m_kind == ViewerKind::Image || m_kind == ViewerKind::Mesh ||
-                           m_kind == ViewerKind::Act || m_kind == ViewerKind::Ui;
+                           m_kind == ViewerKind::Act || m_kind == ViewerKind::Ui || m_kind == ViewerKind::EtWorld;
     const char* binLabel = m_binaryView ? "Back to viewer" : "Binary";
     dntui::push_ui_font();
     ImGui::AlignTextToFramePadding();
@@ -3629,6 +4011,8 @@ void DntApp::drawViewerPanel() {
         drawActViewer();
     } else if (m_kind == ViewerKind::Ui) {
         drawUiViewer();
+    } else if (m_kind == ViewerKind::EtWorld) {
+        drawEtWorldViewer();
     } else {
         m_textView.draw("##text_view", ImGui::GetContentRegionAvail());
     }
@@ -3786,6 +4170,7 @@ std::string DntApp::statusText() const {
         case ViewerKind::Mesh: view = "3D mesh"; break;
         case ViewerKind::Act: view = "ACT"; break;
         case ViewerKind::Ui: view = "UI layout"; break;
+        case ViewerKind::EtWorld: view = "EtWorld"; break;
         case ViewerKind::Default: view = "bytes"; break;
     }
     if (jobRunning()) {
