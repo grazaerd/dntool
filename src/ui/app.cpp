@@ -4365,6 +4365,7 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
     void* mainHwnd = mainWin ? mainWin->GetWindowHandle() : nullptr;
     double refreshHz = kDefaultRefreshHz;
     void* lastMonitor = nullptr;
+    void* lastTimingHwnd = nullptr;
     Clock::time_point lastRefreshQuery{};
     auto nextAutosave = Clock::now() + std::chrono::seconds(1);
     bool exitSaved = false;
@@ -4374,8 +4375,18 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
     auto nextFrame = Clock::now();
     double lastPeriod = 1.0 / refreshHz;
 
-    auto input_hash = [](ImGuiIO& io) -> uint64_t {
-        uint64_t h = 1469598103934665603ull;
+    // Every platform window (main + floating Viewer/Files/etc.) has its own ImGuiContext/IO.
+    // Input in a floating window only updates that context, so power-saver/input detection must
+    // aggregate all of them; otherwise floating-viewport camera movement is throttled to 5 FPS.
+    auto each_platform_io = [&](auto&& fn) {
+        if (mainWin && mainWin->HasContext()) fn(mainWin->GetContext()->IO);
+        const ImWindow::ImwPlatformWindowVector& secondaries = mgr.GetSecondariesPlatformWindows();
+        for (int i = 0; i < secondaries.Size; ++i) {
+            ImWindow::ImwPlatformWindow* w = secondaries[i];
+            if (w != nullptr && w->HasContext()) fn(w->GetContext()->IO);
+        }
+    };
+    auto mix_io = [](uint64_t& h, ImGuiIO& io) {
         auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
         mix(static_cast<uint64_t>(static_cast<int64_t>(io.MousePos.x * 16.0f)));
         mix(static_cast<uint64_t>(static_cast<int64_t>(io.MousePos.y * 16.0f)));
@@ -4385,7 +4396,6 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
         for (int i = 0; i < ImGuiKey_NamedKey_COUNT; ++i)
             if (io.KeysData[i].Down) mix(static_cast<uint64_t>(i + 1) * 2654435761ull);
         if (io.WantTextInput) mix(0x12345678ull);
-        return h;
     };
 
     DNTOOLS_TRACY_SET_THREAD_NAME("Main Thread");
@@ -4420,32 +4430,49 @@ int runApp(ImWindow::ImwWindowManagerDX11& mgr, const std::vector<std::string>& 
         }
 
         const bool syncResized = mgr.WasResizedSynchronously();
-        ImGuiIO* io = (mainWin && mainWin->GetContext()) ? &mainWin->GetContext()->IO : nullptr;
-        if (io) {
-            const uint64_t h = input_hash(*io);
-            if (!haveInputHash || h != lastInputHash) {
-                haveInputHash = true;
-                lastInputHash = h;
-                lastInputTime = now;
-            }
+        uint64_t inputHash = 1469598103934665603ull;
+        each_platform_io([&](ImGuiIO& io) { mix_io(inputHash, io); });
+        if (!haveInputHash || inputHash != lastInputHash) {
+            haveInputHash = true;
+            lastInputHash = inputHash;
+            lastInputTime = now;
         }
 
-        if (mainHwnd != nullptr) {
-            void* mon = dntui::window_monitor(mainHwnd);
-            if (mon != lastMonitor || now - lastRefreshQuery >= std::chrono::seconds(1)) {
+        // Follow the monitor of the focused platform window (a floating Viewer may be on a
+        // different monitor/refresh rate than the main window).
+        ImWindow::ImwPlatformWindow* timingWin = mgr.GetFocusedPlatformWindow();
+        if (timingWin == nullptr) timingWin = mainWin;
+        void* timingHwnd = timingWin ? timingWin->GetWindowHandle() : mainHwnd;
+        if (timingHwnd != nullptr) {
+            void* mon = dntui::window_monitor(timingHwnd);
+            if (timingHwnd != lastTimingHwnd || mon != lastMonitor ||
+                now - lastRefreshQuery >= std::chrono::seconds(1)) {
+                lastTimingHwnd = timingHwnd;
                 lastMonitor = mon;
                 lastRefreshQuery = now;
-                const int hz = dntui::window_refresh_rate_hz(mainHwnd);
+                const int hz = dntui::window_refresh_rate_hz(timingHwnd);
                 if (hz > 0) refreshHz = static_cast<double>(hz);
             }
         }
 
-        const bool minimized = mainWin && mainWin->IsWindowMinimized();
-        bool inputActive = (now - lastInputTime) < std::chrono::duration<double>(kPowerSaverIdleSeconds);
-        if (io) {
-            if (io->WantTextInput || io->NavActive) inputActive = true;
-            for (int i = 0; i < 5; ++i) if (io->MouseDown[i]) inputActive = true;
+        // Only treat the app as minimized when every platform window is minimized; a floating
+        // Viewer keeps full-rate interactive updates even if the main window is minimized.
+        bool minimized = mainWin != nullptr && mainWin->IsWindowMinimized();
+        if (minimized) {
+            const ImWindow::ImwPlatformWindowVector& secondaries = mgr.GetSecondariesPlatformWindows();
+            for (int i = 0; i < secondaries.Size; ++i) {
+                ImWindow::ImwPlatformWindow* w = secondaries[i];
+                if (w != nullptr && !w->IsWindowMinimized()) {
+                    minimized = false;
+                    break;
+                }
+            }
         }
+        bool inputActive = (now - lastInputTime) < std::chrono::duration<double>(kPowerSaverIdleSeconds);
+        each_platform_io([&](ImGuiIO& io) {
+            if (io.WantTextInput || io.NavActive) inputActive = true;
+            for (int i = 0; i < 5; ++i) if (io.MouseDown[i]) inputActive = true;
+        });
         const bool active = app.wantsContinuousFrames() || inputActive;
         const double targetHz = (minimized || !active)
             ? std::min(refreshHz, kPowerSaverIdleHz)
