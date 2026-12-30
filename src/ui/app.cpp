@@ -2440,6 +2440,9 @@ void DntApp::drawEtWorldViewer() {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Grid under mapdata\\Grid (select Infomation or a GridInfo.ini file)");
     if (m_etWorldPreview) {
+        // Map controls are hidden in single-prop preview: draw3DControlsRow() provides
+        // Wire/Grid/Reset view/BG there, so drawing both would create duplicate ImGui IDs.
+        if (!m_etPropPreview) {
         ImGui::SameLine();
         ImGui::TextDisabled("|");
         ImGui::SameLine();
@@ -2477,6 +2480,7 @@ void DntApp::drawEtWorldViewer() {
                 ImGui::SetTooltip("Animate all proptable.dnt ActProp instances in the world at 60 fps (CPU skinning)");
             }
         }
+        }
         if (!m_etAnimatedProps.empty()) {
             int pendingProp = -2; // -2 = none, -1 = back to map, >=0 = prop choice
             std::string propLabel = "Animate prop (" + std::to_string(m_etAnimatedProps.size()) + ")...";
@@ -2484,7 +2488,7 @@ void DntApp::drawEtWorldViewer() {
                 m_etAnimatedPropIndex < static_cast<int>(m_etAnimatedProps.size())) {
                 propLabel = m_etAnimatedProps[static_cast<std::size_t>(m_etAnimatedPropIndex)].skin;
             }
-            ImGui::SameLine();
+            if (!m_etPropPreview) ImGui::SameLine();
             ImGui::SetNextItemWidth(260.0f);
             if (ImGui::BeginCombo("##etworld_anim_prop", propLabel.c_str())) {
                 if (ImGui::Selectable("<< Back to full map", !m_etPropPreview)) pendingProp = -1;
