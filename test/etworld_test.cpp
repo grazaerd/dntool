@@ -3,8 +3,10 @@
 //
 // Build (from J:\dntool):
 //   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/etworld_test.cpp \
-//     src/viewers/etworld.cpp src/viewers/etworld_scene.cpp src/viewers/msh.cpp \
-//     src/viewers/skn.cpp src/viewers/material.cpp src/viewers/skeleton.cpp \
+//     src/viewers/etworld.cpp src/viewers/etworld_scene.cpp src/viewers/prop_table.cpp \
+//     src/dnt/dnt_table.cpp src/viewers/act.cpp src/viewers/act_library.cpp \
+//     src/viewers/ani.cpp src/viewers/msh.cpp src/viewers/skn.cpp \
+//     src/viewers/material.cpp src/viewers/skeleton.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
 //     build-release/lib/libdeflate/libdeflate.a -o test/etworld_test.exe
 //
@@ -18,7 +20,9 @@
 #include "viewers/etworld_scene.hpp"
 
 #include "pak/pak_core.hpp"
+#include "dnt/dnt_table.hpp"
 #include "viewers/msh.hpp"
+#include "viewers/prop_table.hpp"
 #include "viewers/skn.hpp"
 
 #include <algorithm>
@@ -29,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -733,6 +738,36 @@ void testWaterAndOverlays(const Corpus& c) {
         check(scCap.stats.event_area_overlays == 10);
         check(!scCap.stats.warnings.empty());
     }
+    // Trigger hitboxes: EventAreaInfo boxes whose unique_id is referenced by Trigger.ini param_type 6.
+    {
+        EtWorld w;
+        std::string err;
+        check(load_etworld_grid("mapdata", "11-1a", provider, w, &err));
+        check(!w.sectors.empty() && w.sectors[0].has_trigger_info && !w.sectors[0].triggers.empty());
+        std::size_t refs = 0;
+        for (const auto& tg : w.sectors[0].triggers) refs += tg.event_area_refs.size();
+        check(refs == 70); // verified against shipped 11-1a/0_0 Trigger.ini
+        EtWorldSceneOptions o;
+        o.terrain = false; o.props = false; o.water = false;
+        EtWorldScene scOff;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOff, &err));
+        check(scOff.stats.trigger_boxes == 0 && scOff.msh.meshes.empty());
+        o.show_triggers = true;
+        EtWorldScene scOn;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scOn, &err));
+        check(scOn.stats.trigger_refs_matched == static_cast<int>(refs));
+        check(scOn.stats.trigger_areas_referenced > 0);
+        check(scOn.stats.trigger_boxes > 0 && scOn.stats.trigger_boxes <= 28);
+        check(scOn.msh.meshes.size() == scOn.skn.entries.size() && !scOn.msh.meshes.empty());
+        check(scOn.stats.has_bounds);
+        bool blend = true;
+        for (const SknEntry& e : scOn.skn.entries) if (e.fxFileName != "Flat.fx") blend = false;
+        check(blend);
+        o.max_trigger_boxes = 3;
+        EtWorldScene scCap;
+        check(build_etworld_scene(w, o, read_fn, resolve_fn, scCap, &err));
+        check(scCap.stats.trigger_boxes == 3 && !scCap.stats.warnings.empty());
+    }
     // Decal overlays (107_1a: 1 decal with DefaultLayerTexture.dds).
     {
         EtWorld w;
@@ -787,6 +822,93 @@ void testWaterAndOverlays(const Corpus& c) {
         check(scAll.msh.meshes.size() == scAll.skn.entries.size());
         check(scAll.stats.event_area_overlays > 0 && scAll.stats.navmesh_cells == 71);
     }
+}
+
+void testAnimatedProps(const Corpus& c) {
+    std::vector<std::uint8_t> pt_bytes;
+    for (const auto& pak : c.paks) {
+        for (const auto& e : pak.entries()) {
+            if (e.isTombstone()) continue;
+            if (lowerAscii(e.fullPath) == "resource\\ext\\proptable.dnt") {
+                pt_bytes = pak.readSubfile(e);
+                break;
+            }
+        }
+        if (!pt_bytes.empty()) break;
+    }
+    check(!pt_bytes.empty());
+    auto pt = dnt::viewers::PropTable::parse(pt_bytes);
+    check(pt.ok && pt.table.size() == 7483);
+    if (!pt.ok) return;
+
+    const EtWorldProvider provider = [&](const std::string& p) { return c.read(p); };
+    const EtWorldReadFn read_fn = [&](const std::string& p) { return c.read(p); };
+    const EtWorldResolveFn resolve_fn = [&](const std::string& n, const std::string& prefer) {
+        return c.resolve(n, prefer);
+    };
+    EtWorld w;
+    std::string err;
+    check(load_etworld_grid("mapdata", "1-1a", provider, w, &err));
+    EtWorldSceneOptions off;
+    off.terrain = false; off.water = false; off.props = true;
+    EtWorldScene scOff;
+    check(build_etworld_scene(w, off, read_fn, resolve_fn, scOff, &err));
+    check(scOff.dynamic_slots.empty() && scOff.stats.props_animated == 0);
+
+    EtWorldSceneOptions on = off;
+    on.animate_props = true;
+    on.prop_table = &pt.table;
+    EtWorldScene scOn;
+    check(build_etworld_scene(w, on, read_fn, resolve_fn, scOn, &err));
+    std::printf("  animated props (1-1a): total=%d loaded=%d animated=%d/%d skins=%d slots=%zu verts=%d\n",
+                scOn.stats.props_total, scOn.stats.props_loaded, scOn.stats.props_animated_loaded,
+                scOn.stats.props_animated, scOn.stats.animated_prop_skins, scOn.dynamic_slots.size(),
+                scOn.stats.animated_prop_vertices);
+    check(scOn.stats.props_animated > 0 && scOn.stats.props_animated_loaded > 0);
+    check(scOn.stats.animated_prop_skins > 0);
+    check(scOn.dynamic_slots.size() == static_cast<std::size_t>(scOn.stats.animated_prop_skins));
+    check(scOn.stats.animated_prop_vertices > 0);
+    check(scOn.msh.meshes.size() == scOn.skn.entries.size());
+    check(!update_etworld_animated(scOff, 20.0f)); // no runtime
+    check(update_etworld_animated(scOn, 0.0f));
+    std::vector<std::vector<float>> snap0;
+    for (const auto& s : scOn.dynamic_slots) {
+        std::vector<float> flat;
+        for (const auto& v : s.vertices) flat.insert(flat.end(), {v.pos[0], v.pos[1], v.pos[2]});
+        snap0.push_back(std::move(flat));
+        for (const auto& v : s.vertices) {
+            check(std::isfinite(v.pos[0]) && std::isfinite(v.pos[1]) && std::isfinite(v.pos[2]));
+        }
+    }
+    check(update_etworld_animated(scOn, 20.0f));
+    std::size_t changed_v = 0;
+    for (std::size_t si = 0; si < scOn.dynamic_slots.size(); ++si) {
+        const auto& s = scOn.dynamic_slots[si];
+        const auto& a = snap0[si];
+        for (std::size_t vi = 0; vi < s.vertices.size() && vi * 3 + 2 < a.size(); ++vi) {
+            if (std::fabs(s.vertices[vi].pos[0] - a[vi * 3]) > 1e-4f ||
+                std::fabs(s.vertices[vi].pos[1] - a[vi * 3 + 1]) > 1e-4f ||
+                std::fabs(s.vertices[vi].pos[2] - a[vi * 3 + 2]) > 1e-4f) ++changed_v;
+        }
+    }
+    check(changed_v > 0);
+    std::vector<std::vector<float>> snap20;
+    for (const auto& s : scOn.dynamic_slots) {
+        std::vector<float> flat;
+        for (const auto& v : s.vertices) flat.insert(flat.end(), {v.pos[0], v.pos[1], v.pos[2]});
+        snap20.push_back(std::move(flat));
+    }
+    check(update_etworld_animated(scOn, 20.0f)); // deterministic seek
+    std::size_t diffs = 0;
+    for (std::size_t si = 0; si < scOn.dynamic_slots.size(); ++si) {
+        const auto& s = scOn.dynamic_slots[si];
+        for (std::size_t vi = 0; vi < s.vertices.size() && vi * 3 + 2 < snap20[si].size(); ++vi) {
+            if (std::fabs(s.vertices[vi].pos[0] - snap20[si][vi * 3]) > 1e-4f ||
+                std::fabs(s.vertices[vi].pos[1] - snap20[si][vi * 3 + 1]) > 1e-4f ||
+                std::fabs(s.vertices[vi].pos[2] - snap20[si][vi * 3 + 2]) > 1e-4f) ++diffs;
+        }
+    }
+    check(diffs == 0);
 }
 
 void testCorpus(const fs::path& pak_dir) {
@@ -863,6 +985,18 @@ void testCorpus(const fs::path& pak_dir) {
             check(sec.has_trigger_define && !sec.trigger_defines.empty());
             check(sec.has_trigger_info && !sec.triggers.empty());
             check(!sec.triggers[0].name.empty() && !sec.triggers[0].category.empty());
+            // Trigger.ini param_type=6 (EventArea) links to EventAreaInfo unique_id hitboxes.
+            std::set<std::int32_t> area_uids;
+            for (const auto& a : sec.event_info.areas) area_uids.insert(a.unique_id);
+            std::size_t area_refs = 0, matched_refs = 0;
+            for (const auto& tg : sec.triggers) {
+                if (!tg.scripts.empty()) check(!tg.scripts.front().empty());
+                for (std::int32_t uid : tg.event_area_refs) {
+                    ++area_refs;
+                    if (area_uids.count(uid)) ++matched_refs;
+                }
+            }
+            check(area_refs > 0 && matched_refs > 0 && matched_refs == area_refs);
             check(sec.water.present && !sec.water.new_format && sec.water.alpha_width == 512);
             check(sec.prop_info.props.size() == 107);
             if (!sec.prop_info.props.empty()) {
@@ -979,6 +1113,7 @@ void testCorpus(const fs::path& pak_dir) {
     }
 
     testWaterAndOverlays(c);
+    testAnimatedProps(c);
 }
 
 } // namespace

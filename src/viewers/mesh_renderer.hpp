@@ -93,6 +93,13 @@ struct TerrainBatch {
     std::array<float, 4> rotations{}; // degrees (optional, 0 default)
 };
 
+// Interleaved vertex layout of a dynamic GPU mesh (32 bytes, matches the renderer's MeshVertex).
+struct DynamicMeshVertex {
+    float pos[3]{};
+    float nrm[3]{};
+    float uv[2]{};
+};
+
 // Orbit camera in normalized model space (model center at origin, extent ~60 units).
 struct Camera {
     float yaw = 45.0f;       // degrees, rotation around world Y first
@@ -136,6 +143,20 @@ public:
     // empty (no textures).  Returns false and fills last_error() on failure (e.g. not init'd).
     bool set_scene(const Msh* msh, const Skn* skn, const Ani* ani, int animIndex,
                    TextureProvider provider);
+
+    // --- Dynamic mesh vertex updates (e.g. CPU-animated EtWorld prop instances) ---------------
+    // Marks the given `Msh::meshes` indices as caller-owned dynamic meshes after set_scene().
+    // Each index must correspond to a live GpuMesh (submeshes dropped by skipSubmesh / empty
+    // faces are rejected); returns false with last_error() set otherwise.  A CPU shadow of the
+    // current vertex data is allocated for each mesh; bounds, index buffers, materials and
+    // textures remain immutable.  Shadows are cleared by set_scene()/release_scene().
+    bool set_dynamic_meshes(const std::vector<int>& mesh_indices);
+    // Updates [vertex_offset, vertex_offset + vertex_count) of a dynamic mesh's CPU shadow from
+    // `vertices`, then re-uploads the full shadow to its DYNAMIC vertex buffer with
+    // D3D11_MAP_WRITE_DISCARD.  Returns false with last_error() set on invalid input or Map
+    // failure; never throws.  No-op (true) when vertex_count == 0 and the mesh/range is valid.
+    bool update_dynamic_mesh(int mesh_index, std::uint32_t vertex_offset, std::uint32_t vertex_count,
+                             const DynamicMeshVertex* vertices);
 
     // Replaces the optional static terrain pass (rendered opaque/lit in the same offscreen target,
     // camera and bounds normalization as the mesh scene). Caller calls set_scene(...) for

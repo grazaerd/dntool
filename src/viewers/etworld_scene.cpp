@@ -5,12 +5,52 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
+#include <tuple>
+#include <unordered_set>
 
+#include "viewers/act.hpp"
+#include "viewers/act_library.hpp"
+#include "viewers/ani.hpp"
 #include "viewers/dds.hpp"
 #include "viewers/material.hpp"
+#include "viewers/prop_table.hpp"
 #include "viewers/skeleton.hpp"
 
 namespace dnt::viewers {
+
+// Opaque per-instance skinning / ACT timeline state owned by EtWorldScene::anim_runtime.
+class EtWorldAnimRuntime {
+public:
+    struct ChainStep {
+        const ActAction* action = nullptr; // pinned in Instance::act_lib (may be null)
+        int anim_index = 0;                // selected ANI animation for this step
+        int length = 60;                   // action length, default 60 when no ACT
+    };
+    struct MeshRef {
+        int slot_index = -1;       // index in EtWorldScene::dynamic_slots
+        int source_mesh_index = -1; // index in Instance::msh->meshes
+        std::uint32_t vertex_offset = 0;
+        std::uint32_t vertex_count = 0;
+    };
+    struct Instance {
+        std::shared_ptr<Msh> msh;             // group's prop MSH (skin matrices / bones)
+        std::shared_ptr<Ani> ani;             // group's ANI, or null for rest pose
+        std::shared_ptr<ActLibrary> act_lib;  // owns the pinned ActAction pointers
+        Mat4 world{};
+        std::uint64_t seed = 0;
+        float phase = 0.0f;          // deterministic phase in frames
+        float timeline_frames = 1.0f; // total length of chain
+        std::vector<ChainStep> chain;
+        std::vector<MeshRef> meshes;
+    };
+
+    std::vector<Instance> instances;
+    // Reused across frames to avoid per-instance/per-frame heap churn.
+    std::vector<Mat4> skin_scratch;
+    std::vector<DeformedMesh> deformed_scratch;
+};
+
 namespace {
 
 std::string lower_ascii(std::string_view s) {
@@ -44,6 +84,10 @@ void update_bounds(EtWorldSceneStats& st, float x, float y, float z) {
     st.bounds_max[0] = std::max(st.bounds_max[0], x);
     st.bounds_max[1] = std::max(st.bounds_max[1], y);
     st.bounds_max[2] = std::max(st.bounds_max[2], z);
+}
+
+void add_warning(EtWorldSceneStats& st, const std::string& msg) {
+    if (st.warnings.size() < 32) st.warnings.push_back(msg);
 }
 
 void add_synthetic_material(Skn& skn, const std::string& name, const std::string& fx_name,
@@ -567,58 +611,393 @@ void add_prop_mesh(EtWorldScene& scene, EtWorldSceneStats& st, const Msh& msh, c
     st.prop_triangles += tri_count;
 }
 
+const PropAssetCacheEntry& get_prop_asset(const std::string& name, const std::string& prop_root,
+                                          std::unordered_map<std::string, PropAssetCacheEntry>& cache,
+                                          const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset) {
+    const std::string key = lower_ascii(name);
+    auto cit = cache.find(key);
+    if (cit == cache.end()) {
+        PropAssetCacheEntry entry;
+        const std::string skn_path = resolve_asset ? resolve_asset(name, prop_root) : std::string();
+        if (!skn_path.empty()) {
+            entry.skn_path = skn_path;
+            std::vector<std::uint8_t> sb = read_path(skn_path);
+            std::string perr;
+            if (!sb.empty() && parse_skn(sb, entry.skn, &perr)) {
+                const std::string msh_name = trim_nul_space(entry.skn.mshFileName);
+                const std::string skn_dir = dir_of_path(skn_path);
+                std::string msh_path;
+                if (!msh_name.empty()) msh_path = resolve_asset(msh_name, skn_dir.empty() ? prop_root : skn_dir);
+                if (msh_path.empty()) {
+                    // fall back to same stem + .msh next to the SKN
+                    std::string stem = trim_nul_space(name);
+                    if (stem.size() >= 4 && lower_ascii(stem.substr(stem.size() - 4)) == ".skn") stem.resize(stem.size() - 4);
+                    msh_path = resolve_asset(stem + ".msh", skn_dir.empty() ? prop_root : skn_dir);
+                }
+                if (!msh_path.empty()) {
+                    entry.msh_path = msh_path;
+                    std::vector<std::uint8_t> mb = read_path(msh_path);
+                    if (!mb.empty() && parse_msh(mb, entry.msh, &perr)) {
+                        entry.materials = resolve_materials(entry.msh, &entry.skn);
+                        entry.ok = true;
+                    }
+                }
+            }
+        }
+        cit = cache.emplace(key, std::move(entry)).first;
+    }
+    return cit->second;
+}
+
+// --- Full-world CPU-animated ActProp builder (proptable.dnt rules) ----------------------------
+constexpr int kMaxAnimatedGroups = 32;
+using AnimGroupKey = std::tuple<std::string, std::string, std::string>; // skin, _AniName, _ActName
+
+struct AnimPropCandidate {
+    std::size_t prop_index = 0;
+    std::uint64_t seed = 0;
+    Mat4 world{};
+};
+
+// Same deterministic FNV-style seed as DntApp::rebuildEtAnimatedProps (client _rand() per instance).
+std::uint64_t prop_seed(const EtProp& p) {
+    const float* pos = p.position.data();
+    return static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.unique_id)) * 0x9E3779B97F4A7C15ULL ^
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos[0] * 100.0f)) << 17) ^
+           static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos[2] * 100.0f));
+}
+
+double seed_fraction(std::uint64_t seed) {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (int b = 0; b < 8; ++b) {
+        h ^= (seed >> (8 * b)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+bool try_load_prop_ani(const std::string& name, const std::string& prop_dir, int depth,
+                       std::unordered_set<std::string>& seen, const EtWorldReadFn& read_path,
+                       const EtWorldResolveFn& resolve_asset, std::shared_ptr<Ani>& out) {
+    const std::string clean = trim_nul_space(name);
+    const std::string key = lower_ascii(clean);
+    if (clean.empty() || depth > 8 || !seen.insert(key).second || !resolve_asset) return false;
+    const std::string path = resolve_asset(clean, prop_dir);
+    if (path.empty()) return false;
+    const std::vector<std::uint8_t> bytes = read_path(path);
+    if (bytes.empty()) return false;
+    Ani parsed;
+    std::string perr;
+    if (!parse_ani(bytes, parsed, &perr)) return false;
+    if (!parsed.compound) {
+        if (parsed.animations.empty() || parsed.animationData.empty()) return false;
+        out = std::make_shared<Ani>(std::move(parsed));
+        return true;
+    }
+    for (const std::string& child : parsed.childAnis) {
+        if (try_load_prop_ani(child, prop_dir, depth + 1, seen, read_path, resolve_asset, out)) return true;
+    }
+    return false;
+}
+
+std::shared_ptr<Ani> load_prop_ani(const std::string& ani_name, const std::string& prop_dir,
+                                   const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset) {
+    std::unordered_set<std::string> seen;
+    std::shared_ptr<Ani> out;
+    try_load_prop_ani(ani_name, prop_dir, 0, seen, read_path, resolve_asset, out);
+    return out;
+}
+
+std::shared_ptr<ActLibrary> load_prop_act(const std::string& act_name, const std::string& prop_dir,
+                                          const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset) {
+    if (act_name.empty() || !resolve_asset) return {};
+    const std::string path = resolve_asset(trim_nul_space(act_name), prop_dir);
+    if (path.empty()) return {};
+    std::vector<std::uint8_t> bytes = read_path(path);
+    if (bytes.empty()) return {};
+    ActLibrary::FileProvider provider = [&](const std::string& file) -> std::optional<std::vector<std::uint8_t>> {
+        const std::string p = resolve_asset(trim_nul_space(file), prop_dir);
+        if (p.empty()) return std::nullopt;
+        std::vector<std::uint8_t> b = read_path(p);
+        if (b.empty()) return std::nullopt;
+        return b;
+    };
+    auto lib = std::make_shared<ActLibrary>(
+        ActLibrary::load_from_bytes(act_name, std::move(bytes), prop_dir, provider));
+    return lib->empty() ? std::shared_ptr<ActLibrary>{} : lib;
+}
+
+int match_prop_anim_index(const Ani* ani, std::string_view wanted) {
+    if (!ani || ani->animations.empty()) return 0;
+    const std::string target = lower_ascii(trim_nul_space(wanted));
+    if (!target.empty()) {
+        for (std::size_t i = 0; i < ani->animations.size(); ++i) {
+            if (lower_ascii(trim_nul_space(ani->animations[i].name)) == target) return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+void add_animated_prop_material(EtWorldScene& scene, EtWorldSceneStats& st, const std::string& name,
+                                const MeshMaterial* mat, std::size_t color_index, const std::string& prop_dir,
+                                const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset,
+                                std::unordered_map<std::string, bool>& seen_textures) {
+    if (mat && mat->valid) {
+        const std::string dds = trim_nul_space(mat->diffuseTexName);
+        if (!dds.empty()) ensure_texture(dds, "", prop_dir, read_path, resolve_asset, scene, st, seen_textures);
+        const float alpha = mat->hasAmbientParam ? mat->alpha : mat->ambient[3];
+        add_synthetic_material(scene.skn, name, mat->fxName.empty() ? "Diffuse.fx" : mat->fxName, mat->diffuse,
+                               mat->ambient, mat->alphaBlend || mat->alpha < 1.0f, alpha, dds);
+    } else {
+        const std::uint32_t rgb = kWorldPalette[color_index % (sizeof(kWorldPalette) / sizeof(kWorldPalette[0]))];
+        const std::array<float, 4> col{static_cast<float>((rgb >> 16) & 0xFF) / 255.0f,
+                                       static_cast<float>((rgb >> 8) & 0xFF) / 255.0f,
+                                       static_cast<float>(rgb & 0xFF) / 255.0f, 1.0f};
+        add_synthetic_material(scene.skn, name, "Flat.fx", col, col, false);
+    }
+}
+
+void build_animated_groups(const std::map<AnimGroupKey, std::vector<AnimPropCandidate>>& groups,
+                           const EtWorldSceneOptions& options, EtWorldScene& scene, EtWorldSceneStats& st,
+                           std::unordered_map<std::string, PropAssetCacheEntry>& cache,
+                           std::unordered_map<std::string, bool>& seen_textures, const std::string& prop_root,
+                           const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset) {
+    auto runtime = std::make_shared<EtWorldAnimRuntime>();
+    int group_index = 0;
+    for (const auto& kv : groups) {
+        const AnimGroupKey& key = kv.first;
+        const std::vector<AnimPropCandidate>& insts = kv.second;
+        if (insts.empty()) continue;
+        const std::string& skin = std::get<0>(key);
+        const PropAssetCacheEntry& asset = get_prop_asset(skin, prop_root, cache, read_path, resolve_asset);
+        if (!asset.ok) {
+            st.props_missing_asset += static_cast<int>(insts.size());
+            add_warning(st, "animated prop asset missing/failed: " + skin);
+            continue;
+        }
+        const std::string prop_dir = dir_of_path(asset.msh_path.empty() ? asset.skn_path : asset.msh_path);
+        const std::shared_ptr<Ani> ani = load_prop_ani(std::get<1>(key), prop_dir, read_path, resolve_asset);
+        const std::shared_ptr<ActLibrary> act_lib = load_prop_act(std::get<2>(key), prop_dir, read_path, resolve_asset);
+        const PropTableRow* row = options.prop_table ? options.prop_table->find(skin) : nullptr;
+        const std::string default_action = row ? row->defaultAction : std::string();
+        auto group_msh = std::make_shared<Msh>(asset.msh);
+
+        // Source submeshes shared by all instances of this group.
+        struct Source {
+            int mesh_index = -1;
+            int vertex_count = 0;
+            std::vector<std::uint32_t> faces;
+        };
+        std::vector<Source> sources;
+        for (std::size_t mi = 0; mi < asset.msh.meshes.size(); ++mi) {
+            const Mesh& mesh = asset.msh.meshes[mi];
+            const MeshMaterial* mat = mi < asset.materials.size() ? &asset.materials[mi] : nullptr;
+            if (mat && mat->valid && mat->skipSubmesh) continue;
+            const std::size_t vc = mesh.data.vertexData.size() / 3;
+            if (vc == 0 || vc > 60000) continue;
+            std::vector<std::uint32_t> faces = build_faces(mesh);
+            std::size_t w = 0;
+            for (std::size_t i = 0; i + 2 < faces.size(); i += 3) {
+                const std::uint32_t a = faces[i], b = faces[i + 1], c = faces[i + 2];
+                if (a < vc && b < vc && c < vc) {
+                    faces[w++] = a;
+                    faces[w++] = b;
+                    faces[w++] = c;
+                }
+            }
+            faces.resize(w);
+            if (faces.empty()) continue;
+            sources.push_back({static_cast<int>(mi), static_cast<int>(vc), std::move(faces)});
+        }
+        if (sources.empty()) {
+            st.props_missing_asset += static_cast<int>(insts.size());
+            add_warning(st, "animated prop has no valid meshes: " + skin);
+            continue;
+        }
+
+        std::vector<EtWorldAnimRuntime::Instance> rinstances(insts.size());
+        for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+            const AnimPropCandidate& cand = insts[ii];
+            EtWorldAnimRuntime::Instance& r = rinstances[ii];
+            r.msh = group_msh;
+            r.ani = ani;
+            r.act_lib = act_lib;
+            r.world = cand.world;
+            r.seed = cand.seed;
+
+            const ActAction* chosen = nullptr;
+            if (act_lib) {
+                const auto& acts = act_lib->actions();
+                const std::string want = lower_ascii(trim_nul_space(PropTable::pickDefaultAction(default_action, cand.seed)));
+                if (!want.empty()) {
+                    for (const ActAction* a : acts) {
+                        if (lower_ascii(trim_nul_space(a->name)) == want) { chosen = a; break; }
+                    }
+                }
+                if (!chosen) {
+                    for (const ActAction* a : acts) if (!a->signals.empty()) { chosen = a; break; }
+                }
+                if (!chosen && !acts.empty()) chosen = acts.front();
+            }
+            // Follow next_action_name chains (capped at 8 steps) with a default 60-frame step.
+            std::unordered_set<std::string> seen_actions;
+            const ActAction* cur = chosen;
+            float total_frames = 0.0f;
+            for (int step = 0; step < 8; ++step) {
+                const int len = cur ? std::max(1, static_cast<int>(cur->length)) : 60;
+                r.chain.push_back({cur, cur ? match_prop_anim_index(ani.get(), cur->link_ani_name) : 0, len});
+                total_frames += static_cast<float>(len);
+                if (!cur || !act_lib || cur->next_action_name.empty()) break;
+                const std::string next_name = lower_ascii(trim_nul_space(cur->next_action_name));
+                if (next_name.empty() || next_name == lower_ascii(trim_nul_space(cur->name)) ||
+                    !seen_actions.insert(next_name).second) break;
+                const ActAction* next = nullptr;
+                for (const ActAction* a : act_lib->actions()) {
+                    if (lower_ascii(trim_nul_space(a->name)) == next_name) { next = a; break; }
+                }
+                if (!next) break;
+                cur = next;
+            }
+            if (r.chain.empty()) r.chain.push_back({nullptr, 0, 60});
+            r.timeline_frames = std::max(1.0f, total_frames);
+            r.phase = static_cast<float>(seed_fraction(cand.seed) * static_cast<double>(r.timeline_frames));
+        }
+
+        // One dynamic submesh (and one dynamic slot) per source mesh: all instances of the group
+        // are appended in order; update_etworld_animated rewrites each instance's contiguous range.
+        for (std::size_t si = 0; si < sources.size(); ++si) {
+            const Source& src = sources[si];
+            const Mesh& mesh = asset.msh.meshes[static_cast<std::size_t>(src.mesh_index)];
+            const MeshMaterial* first_mat = src.mesh_index < static_cast<int>(asset.materials.size())
+                                                ? &asset.materials[static_cast<std::size_t>(src.mesh_index)]
+                                                : nullptr;
+            std::vector<DynamicMeshVertex> verts;
+            std::vector<float> pos, nrm, uv;
+            std::vector<std::uint32_t> faces;
+            verts.reserve(static_cast<std::size_t>(src.vertex_count) * insts.size());
+            faces.reserve(src.faces.size() * insts.size());
+            for (std::size_t ii = 0; ii < insts.size(); ++ii) {
+                const std::uint32_t base = static_cast<std::uint32_t>(verts.size());
+                const Mat4& world = insts[ii].world;
+                for (int vi = 0; vi < src.vertex_count; ++vi) {
+                    const std::size_t v = static_cast<std::size_t>(vi);
+                    const Vec3 lp{mesh.data.vertexData[v * 3 + 0], mesh.data.vertexData[v * 3 + 1],
+                                  mesh.data.vertexData[v * 3 + 2]};
+                    const Vec3 ln = v * 3 + 2 < mesh.data.normalData.size()
+                                        ? Vec3{mesh.data.normalData[v * 3 + 0], mesh.data.normalData[v * 3 + 1],
+                                               mesh.data.normalData[v * 3 + 2]}
+                                        : Vec3{0, 1, 0};
+                    const Vec3 wp = mat_transform_point(world, lp);
+                    Vec3 wn = mat_transform_direction(world, ln);
+                    const float nl = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+                    if (nl > 1e-8f) {
+                        wn[0] /= nl; wn[1] /= nl; wn[2] /= nl;
+                    } else {
+                        wn = {0, 1, 0};
+                    }
+                    DynamicMeshVertex dv{};
+                    dv.pos[0] = wp[0]; dv.pos[1] = wp[1]; dv.pos[2] = wp[2];
+                    dv.nrm[0] = wn[0]; dv.nrm[1] = wn[1]; dv.nrm[2] = wn[2];
+                    if (v * 2 + 1 < mesh.data.uvData.size()) {
+                        dv.uv[0] = mesh.data.uvData[v * 2 + 0];
+                        dv.uv[1] = mesh.data.uvData[v * 2 + 1];
+                    }
+                    if (std::isfinite(wp[0]) && std::isfinite(wp[1]) && std::isfinite(wp[2])) {
+                        update_bounds(st, wp[0], wp[1], wp[2]);
+                    }
+                    verts.push_back(dv);
+                }
+                for (std::uint32_t idx : src.faces) faces.push_back(base + idx);
+                rinstances[ii].meshes.push_back({-1, src.mesh_index, base, static_cast<std::uint32_t>(src.vertex_count)});
+            }
+            pos.reserve(verts.size() * 3);
+            nrm.reserve(verts.size() * 3);
+            uv.reserve(verts.size() * 2);
+            for (const DynamicMeshVertex& dv : verts) {
+                pos.insert(pos.end(), {dv.pos[0], dv.pos[1], dv.pos[2]});
+                nrm.insert(nrm.end(), {dv.nrm[0], dv.nrm[1], dv.nrm[2]});
+                uv.insert(uv.end(), {dv.uv[0], dv.uv[1]});
+            }
+            const std::string name = "anim_" + std::to_string(group_index) + "_" + std::to_string(si);
+            add_animated_prop_material(scene, st, name, first_mat, insts.front().prop_index + static_cast<std::size_t>(si),
+                                       prop_dir, read_path, resolve_asset, seen_textures);
+            const std::size_t face_count = faces.size();
+            add_synthetic_mesh(scene.msh, name, std::move(pos), std::move(nrm), std::move(uv), std::move(faces));
+            const int slot_index = static_cast<int>(scene.dynamic_slots.size());
+            const int mesh_index = static_cast<int>(scene.msh.meshes.size()) - 1;
+            scene.dynamic_slots.push_back(
+                EtDynamicMeshSlot{mesh_index, 0, static_cast<std::uint32_t>(verts.size()), std::move(verts)});
+            for (EtWorldAnimRuntime::Instance& r : rinstances) r.meshes.back().slot_index = slot_index;
+            ++st.animated_prop_skins;
+            st.animated_prop_vertices += static_cast<int>(scene.dynamic_slots.back().vertex_count);
+            ++st.prop_meshes;
+            st.prop_vertices += static_cast<int>(scene.dynamic_slots.back().vertex_count);
+            st.prop_triangles += static_cast<int>(face_count / 3);
+        }
+        const bool group_loaded = ani != nullptr;
+        for (EtWorldAnimRuntime::Instance& r : rinstances) {
+            if (group_loaded) ++st.props_animated_loaded;
+            runtime->instances.push_back(std::move(r));
+        }
+        ++group_index;
+    }
+    if (!runtime->instances.empty()) scene.anim_runtime = std::move(runtime);
+}
+
 void build_props(const EtWorld& world, const EtWorldSceneOptions& options, EtWorldScene& scene,
                  EtWorldSceneStats& st, const EtWorldReadFn& read_path, const EtWorldResolveFn& resolve_asset) {
     std::unordered_map<std::string, PropAssetCacheEntry> cache;
     std::unordered_map<std::string, bool> seen_textures;
     const std::string prop_root = world.world_folder + "\\Resource\\Prop";
+    const bool animate = options.animate_props && options.prop_table != nullptr && !options.prop_table->empty();
+    std::map<AnimGroupKey, std::vector<AnimPropCandidate>> groups;
+    int animated_cap_warned = 0;
     for (const EtSector& sec : world.sectors) {
         if (!sec.has_prop_info) continue;
         st.props_total += static_cast<int>(sec.prop_info.props.size());
         for (std::size_t pi = 0; pi < sec.prop_info.props.size(); ++pi) {
-            if (options.max_props > 0 && (st.props_loaded + st.props_missing_asset + st.props_failed) >= options.max_props) {
-                if (st.warnings.size() < 32) st.warnings.push_back("prop preview limited to " + std::to_string(options.max_props));
+            const int attempted = st.props_loaded + st.props_missing_asset + st.props_failed +
+                                  (animate ? st.props_animated : 0);
+            if (options.max_props > 0 && attempted >= options.max_props) {
+                add_warning(st, "prop preview limited to " + std::to_string(options.max_props));
                 break;
             }
             const EtProp& prop = sec.prop_info.props[pi];
             if (prop.name.empty()) { ++st.props_skipped; continue; }
             if (lower_ascii(prop.name) == "camera.skn") { ++st.props_skipped; continue; }
-            const std::string key = lower_ascii(prop.name);
-            auto cit = cache.find(key);
-            if (cit == cache.end()) {
-                PropAssetCacheEntry entry;
-                const std::string skn_path = resolve_asset ? resolve_asset(prop.name, prop_root) : std::string();
-                if (!skn_path.empty()) {
-                    entry.skn_path = skn_path;
-                    std::vector<std::uint8_t> sb = read_path(skn_path);
-                    std::string perr;
-                    if (!sb.empty() && parse_skn(sb, entry.skn, &perr)) {
-                        const std::string msh_name = trim_nul_space(entry.skn.mshFileName);
-                        const std::string skn_dir = dir_of_path(skn_path);
-                        std::string msh_path;
-                        if (!msh_name.empty()) msh_path = resolve_asset(msh_name, skn_dir.empty() ? prop_root : skn_dir);
-                        if (msh_path.empty()) {
-                            // fall back to same stem + .msh next to the SKN
-                            std::string stem = trim_nul_space(prop.name);
-                            if (stem.size() >= 4 && lower_ascii(stem.substr(stem.size() - 4)) == ".skn") stem.resize(stem.size() - 4);
-                            msh_path = resolve_asset(stem + ".msh", skn_dir.empty() ? prop_root : skn_dir);
-                        }
-                        if (!msh_path.empty()) {
-                            entry.msh_path = msh_path;
-                            std::vector<std::uint8_t> mb = read_path(msh_path);
-                            if (!mb.empty() && parse_msh(mb, entry.msh, &perr)) {
-                                entry.materials = resolve_materials(entry.msh, &entry.skn);
-                                entry.ok = true;
-                            }
-                        }
-                    }
+            const PropTableRow* row = animate ? options.prop_table->find(prop.name) : nullptr;
+            const bool is_animated = animate && row != nullptr &&
+                                     is_act_prop_class(options.prop_table->classIdFor(prop.name)) &&
+                                     (!row->aniName.empty() || !row->actName.empty());
+            if (is_animated) {
+                const AnimGroupKey gkey{lower_ascii(prop.name), row->aniName, row->actName};
+                const bool group_exists = groups.find(gkey) != groups.end();
+                if (st.props_animated < options.max_animated_props &&
+                    (group_exists || static_cast<int>(groups.size()) < kMaxAnimatedGroups)) {
+                    ++st.props_animated;
+                    AnimPropCandidate cand;
+                    cand.prop_index = pi;
+                    cand.seed = prop_seed(prop);
+                    cand.world = prop_world_matrix(sec, prop);
+                    groups[gkey].push_back(std::move(cand));
+                    continue;
                 }
-                cit = cache.emplace(key, std::move(entry)).first;
+                if (!animated_cap_warned) {
+                    if (st.props_animated >= options.max_animated_props) {
+                        add_warning(st, "animated props limited to " + std::to_string(options.max_animated_props) +
+                                           " instances");
+                    } else {
+                        add_warning(st, "animated prop skins limited to " + std::to_string(kMaxAnimatedGroups) +
+                                           " unique skins");
+                    }
+                    animated_cap_warned = 1;
+                }
+                // Beyond the cap, fall through to the static path so the prop stays visible.
             }
-            const PropAssetCacheEntry& asset = cit->second;
+            const PropAssetCacheEntry& asset = get_prop_asset(prop.name, prop_root, cache, read_path, resolve_asset);
             if (!asset.ok) {
                 ++st.props_missing_asset;
-                if (st.warnings.size() < 32) st.warnings.push_back("prop asset missing/failed: " + prop.name);
+                add_warning(st, "prop asset missing/failed: " + prop.name);
                 continue;
             }
             const Mat4 world_m = prop_world_matrix(sec, prop);
@@ -629,7 +1008,12 @@ void build_props(const EtWorld& world, const EtWorldSceneOptions& options, EtWor
             }
             ++st.props_loaded;
         }
-        if (options.max_props > 0 && (st.props_loaded + st.props_missing_asset + st.props_failed) >= options.max_props) break;
+        const int attempted2 = st.props_loaded + st.props_missing_asset + st.props_failed +
+                               (animate ? st.props_animated : 0);
+        if (options.max_props > 0 && attempted2 >= options.max_props) break;
+    }
+    if (animate && !groups.empty()) {
+        build_animated_groups(groups, options, scene, st, cache, seen_textures, prop_root, read_path, resolve_asset);
     }
 }
 
@@ -724,6 +1108,144 @@ float sample_terrain_height(const EtWorld& world, float x, float z) {
         return t.heights[static_cast<std::size_t>(gy) * t.width_vertices + gx] * t.height_multiply;
     }
     return 0.0f;
+}
+
+// Trigger hitboxes are EventAreaInfo.ini EtEventArea boxes whose unique_id is referenced by a
+// Trigger.ini element parameter (ParamTypeEnum::EventArea = 6). Client CEtWorldSector::LoadControlArea
+// uses vOffset = center - (vertices-1)*tile/2 (sub_140CEA9F0); rotation is row-vector Y.
+void build_trigger_boxes(const EtWorld& world, const EtWorldSceneOptions& options, EtWorldScene& scene,
+                         EtWorldSceneStats& st) {
+    if (!options.show_triggers || options.max_trigger_boxes <= 0) return;
+    constexpr float d2r = 3.14159265358979323846f / 180.0f;
+    std::unordered_set<std::int32_t> referenced;
+    int matched_refs = 0;
+    for (const EtSector& sec : world.sectors) {
+        for (const auto& tg : sec.triggers) {
+            for (std::int32_t uid : tg.event_area_refs) {
+                referenced.insert(uid);
+                for (const auto& a : sec.event_info.areas) {
+                    if (a.unique_id == uid) { ++matched_refs; break; }
+                }
+            }
+        }
+    }
+    st.trigger_refs_matched = matched_refs;
+    st.trigger_areas_referenced = static_cast<int>(referenced.size());
+
+    auto color_for = [](int control_id) -> std::array<float, 4> {
+        switch (control_id) {
+        case 0: return {0.20f, 1.00f, 0.45f, 0.30f}; // unit / spawn area
+        case 1: return {0.15f, 0.75f, 1.00f, 0.30f}; // event / gate
+        case 2: return {0.80f, 0.85f, 1.00f, 0.30f}; // volume fog
+        case 3: case 4: case 9: return {0.95f, 0.55f, 0.15f, 0.30f}; // PvP
+        case 5: return {1.00f, 0.25f, 0.25f, 0.30f}; // monster set
+        default: return {1.00f, 0.30f, 0.90f, 0.30f}; // custom trigger hitbox
+        }
+    };
+    struct Group {
+        std::array<float, 4> color{};
+        std::vector<float> pos, nrm, uv;
+        std::vector<std::uint32_t> faces;
+        int count = 0;
+    };
+    std::map<int, Group> fills, edges;
+    int drawn = 0;
+    bool capped = false;
+    for (const EtSector& sec : world.sectors) {
+        if (capped) break;
+        if (!sec.has_event_info) continue;
+        const float tile = sec.tile_size > 0.0f ? sec.tile_size : 50.0f;
+        const float tiles_x = static_cast<float>(std::max(0, sec.terrain.width_vertices - 1));
+        const float tiles_z = static_cast<float>(std::max(0, sec.terrain.height_vertices - 1));
+        const float off_x = sec.center_x - (tiles_x * tile) * 0.5f;
+        const float off_z = sec.center_z - (tiles_z * tile) * 0.5f;
+        for (const EtEventArea& a : sec.event_info.areas) {
+            if (referenced.find(a.unique_id) == referenced.end()) continue;
+            if (drawn >= options.max_trigger_boxes) {
+                if (st.warnings.size() < 32) st.warnings.push_back("trigger hitbox overlays limited");
+                capped = true;
+                break;
+            }
+            const std::array<float, 4> col = color_for(a.control_id);
+            Group& g = fills[a.control_id];
+            g.color = col;
+            const float ang = -a.rotate * d2r;
+            const float c = std::cos(ang), s = std::sin(ang);
+            const float cx = (a.min[0] + a.max[0]) * 0.5f + off_x;
+            const float cz = (a.min[2] + a.max[2]) * 0.5f + off_z;
+            auto rot = [&](float wx, float wz) -> std::pair<float, float> {
+                const float dx = wx - cx, dz = wz - cz;
+                return {cx + dx * c - dz * s, cz + dx * s + dz * c};
+            };
+            const float y0 = std::min(a.min[1], a.max[1]);
+            float y1 = std::max(a.min[1], a.max[1]);
+            if (y1 - y0 < 10.0f) y1 = y0 + 100.0f;
+            const auto [x0, z0] = rot(a.min[0] + off_x, a.min[2] + off_z);
+            const auto [x1, z1] = rot(a.max[0] + off_x, a.min[2] + off_z);
+            const auto [x2, z2] = rot(a.max[0] + off_x, a.max[2] + off_z);
+            const auto [x3, z3] = rot(a.min[0] + off_x, a.max[2] + off_z);
+            const std::uint32_t base = static_cast<std::uint32_t>(g.pos.size() / 3);
+            g.pos.insert(g.pos.end(),
+                         {x0, y0, z0, x1, y0, z1, x2, y0, z2, x3, y0, z3,
+                          x0, y1, z0, x1, y1, z1, x2, y1, z2, x3, y1, z3});
+            for (int i = 0; i < 8; ++i) g.nrm.insert(g.nrm.end(), {0.0f, 1.0f, 0.0f});
+            for (int i = 0; i < 8; ++i) g.uv.insert(g.uv.end(), {0.0f, 0.0f});
+            g.faces.insert(g.faces.end(),
+                           {base + 4, base + 5, base + 6, base + 4, base + 6, base + 7,
+                            base + 0, base + 2, base + 1, base + 0, base + 3, base + 2,
+                            base + 0, base + 1, base + 5, base + 0, base + 5, base + 4,
+                            base + 1, base + 2, base + 6, base + 1, base + 6, base + 5,
+                            base + 2, base + 3, base + 7, base + 2, base + 7, base + 6,
+                            base + 3, base + 0, base + 4, base + 3, base + 4, base + 7});
+            ++g.count;
+
+            // Bright thin edge bars so trigger hitboxes read as wireframes over terrain.
+            Group& e = edges[a.control_id];
+            e.color = {col[0], col[1], col[2], 0.90f};
+            const float w = 2.0f;
+            const float corners[8][3] = {{x0, y0, z0}, {x1, y0, z1}, {x2, y0, z2}, {x3, y0, z3},
+                                         {x0, y1, z0}, {x1, y1, z1}, {x2, y1, z2}, {x3, y1, z3}};
+            static const int bar_pairs[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},
+                                                 {0,4},{1,5},{2,6},{3,7}};
+            for (const auto& pr : bar_pairs) {
+                const float* A = corners[pr[0]];
+                const float* B = corners[pr[1]];
+                float dx = B[0] - A[0], dy = B[1] - A[1], dz = B[2] - A[2];
+                const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (len < 1e-4f) continue;
+                dx /= len; dy /= len; dz /= len;
+                float sx = -dz, sz = dx;
+                const float sl = std::sqrt(sx * sx + sz * sz);
+                if (sl < 1e-4f) { sx = 1.0f; sz = 0.0f; } else { sx /= sl; sz /= sl; }
+                const float hw = w * 0.5f;
+                const std::uint32_t eb = static_cast<std::uint32_t>(e.pos.size() / 3);
+                e.pos.insert(e.pos.end(), {
+                    A[0] - sx * hw, A[1] - hw, A[2] - sz * hw,
+                    B[0] - sx * hw, B[1] - hw, B[2] - sz * hw,
+                    B[0] + sx * hw, B[1] + hw, B[2] + sz * hw,
+                    A[0] + sx * hw, A[1] + hw, A[2] + sz * hw});
+                for (int k = 0; k < 4; ++k) e.nrm.insert(e.nrm.end(), {0.0f, 1.0f, 0.0f});
+                for (int k = 0; k < 4; ++k) e.uv.insert(e.uv.end(), {0.0f, 0.0f});
+                e.faces.insert(e.faces.end(), {eb, eb + 1, eb + 2, eb, eb + 2, eb + 3});
+            }
+            ++drawn;
+            update_bounds(st, std::min(x0, x2), y0, std::min(z0, z2));
+            update_bounds(st, std::max(x0, x2), y1, std::max(z0, z2));
+        }
+    }
+    for (auto& kv : fills) {
+        Group& g = kv.second;
+        const std::string name = "trigger_box_" + std::to_string(kv.first);
+        add_synthetic_mesh(scene.msh, name, std::move(g.pos), std::move(g.nrm), std::move(g.uv), std::move(g.faces));
+        add_synthetic_material(scene.skn, name, "Flat.fx", g.color, g.color, true, g.color[3]);
+    }
+    for (auto& kv : edges) {
+        Group& e = kv.second;
+        const std::string name = "trigger_edges_" + std::to_string(kv.first);
+        add_synthetic_mesh(scene.msh, name, std::move(e.pos), std::move(e.nrm), std::move(e.uv), std::move(e.faces));
+        add_synthetic_material(scene.skn, name, "Flat.fx", e.color, e.color, true, e.color[3]);
+    }
+    st.trigger_boxes = drawn;
 }
 
 void build_decals(const EtWorld& world, const EtWorldSceneOptions& options, const EtWorldReadFn& read_path,
@@ -838,8 +1360,62 @@ bool build_etworld_scene(const EtWorld& world, const EtWorldSceneOptions& option
     }
     if (options.props) build_props(world, options, out, out.stats, read_path, resolve_asset);
     build_event_areas(world, options, out, out.stats);
+    build_trigger_boxes(world, options, out, out.stats);
     build_decals(world, options, read_path, resolve_asset, out, out.stats);
     build_navmesh(world, options, out, out.stats);
+    return true;
+}
+
+bool update_etworld_animated(EtWorldScene& scene, float frame60) {
+    const std::shared_ptr<EtWorldAnimRuntime>& rt = scene.anim_runtime;
+    if (!rt || rt->instances.empty() || scene.dynamic_slots.empty()) return false;
+    if (!std::isfinite(frame60)) return true;
+    for (const EtWorldAnimRuntime::Instance& inst : rt->instances) {
+        if (!inst.ani || inst.ani->compound || inst.ani->animations.empty() || inst.ani->animationData.empty() ||
+            inst.chain.empty() || inst.meshes.empty()) continue;
+        float t = std::fmod(frame60 + inst.phase, inst.timeline_frames);
+        if (t < 0.0f) t += inst.timeline_frames;
+        std::size_t step_index = 0;
+        float local_frame = t;
+        for (; step_index + 1 < inst.chain.size(); ++step_index) {
+            const float len = static_cast<float>(inst.chain[step_index].length);
+            if (local_frame < len) break;
+            local_frame -= len;
+        }
+        const EtWorldAnimRuntime::ChainStep& step = inst.chain[step_index];
+        rt->skin_scratch = compute_skin_matrices(*inst.msh, inst.ani.get(), step.anim_index, local_frame);
+        rt->deformed_scratch = deform_all(*inst.msh, rt->skin_scratch);
+        for (const EtWorldAnimRuntime::MeshRef& mr : inst.meshes) {
+            if (mr.slot_index < 0 || static_cast<std::size_t>(mr.slot_index) >= scene.dynamic_slots.size() ||
+                mr.source_mesh_index < 0 || static_cast<std::size_t>(mr.source_mesh_index) >= rt->deformed_scratch.size()) {
+                continue;
+            }
+            const DeformedMesh& d = rt->deformed_scratch[static_cast<std::size_t>(mr.source_mesh_index)];
+            EtDynamicMeshSlot& slot = scene.dynamic_slots[static_cast<std::size_t>(mr.slot_index)];
+            const std::size_t vc = std::min<std::size_t>(mr.vertex_count, d.positions.size() / 3);
+            if (static_cast<std::uint64_t>(mr.vertex_offset) + vc > slot.vertices.size()) continue;
+            DynamicMeshVertex* dst = slot.vertices.data() + mr.vertex_offset;
+            for (std::size_t vi = 0; vi < vc; ++vi) {
+                const Vec3 lp{d.positions[vi * 3 + 0], d.positions[vi * 3 + 1], d.positions[vi * 3 + 2]};
+                const Vec3 ln = vi * 3 + 2 < d.normals.size()
+                                    ? Vec3{d.normals[vi * 3 + 0], d.normals[vi * 3 + 1], d.normals[vi * 3 + 2]}
+                                    : Vec3{0, 1, 0};
+                const Vec3 wp = mat_transform_point(inst.world, lp);
+                Vec3 wn = mat_transform_direction(inst.world, ln);
+                const float nl = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+                if (nl > 1e-8f) {
+                    wn[0] /= nl; wn[1] /= nl; wn[2] /= nl;
+                } else {
+                    wn = {0, 1, 0};
+                }
+                if (!std::isfinite(wp[0]) || !std::isfinite(wp[1]) || !std::isfinite(wp[2]) ||
+                    !std::isfinite(wn[0]) || !std::isfinite(wn[1]) || !std::isfinite(wn[2])) continue;
+                dst[vi].pos[0] = wp[0]; dst[vi].pos[1] = wp[1]; dst[vi].pos[2] = wp[2];
+                dst[vi].nrm[0] = wn[0]; dst[vi].nrm[1] = wn[1]; dst[vi].nrm[2] = wn[2];
+                // UVs stay at their rest values (copied into the staging buffer at build time).
+            }
+        }
+    }
     return true;
 }
 

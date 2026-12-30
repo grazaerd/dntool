@@ -192,6 +192,10 @@ struct EtTriggerObject {
     int condition_count = 0;
     int action_count = 0;
     int event_count = 0;
+    // Script names (condition/action/event elements) and EventArea unique_id refs (param_type 6,
+    // int32) linking this trigger to EtEventArea::unique_id hitboxes in EventAreaInfo.ini.
+    std::vector<std::string> scripts;
+    std::vector<std::int32_t> event_area_refs;
 };
 
 // Per-sector terrain (the visual mesh source + optional terrain data).

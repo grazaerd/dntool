@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -99,6 +101,7 @@ struct MeshVertex {
     float uv[2];
 };
 static_assert(sizeof(MeshVertex) == 32, "MeshVertex stride");
+static_assert(sizeof(DynamicMeshVertex) == sizeof(MeshVertex), "DynamicMeshVertex stride");
 
 struct alignas(16) TerrainCB {
     float distances[4]; // world units per UV repeat (<= 0 -> 1)
@@ -890,6 +893,9 @@ struct MeshRenderer::Impl {
         int emissive = 0;
         float diffuse[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         float ambient[4] = {0.7f, 0.7f, 0.7f, 1.0f};
+        // Present only for caller-owned dynamic meshes (set_dynamic_meshes); full VB shadow so
+        // partial updates can be uploaded with D3D11_MAP_WRITE_DISCARD.
+        std::optional<std::vector<MeshVertex>> cpu_vb;
     };
     std::vector<GpuMesh> meshes;
 
@@ -1127,6 +1133,7 @@ struct MeshRenderer::Impl {
     void release_scene() {
         release_terrain();
         for (GpuMesh& g : meshes) {
+            g.cpu_vb.reset();
             safe_release(g.vb);
             safe_release(g.ib);
         }
@@ -2065,40 +2072,81 @@ struct MeshRenderer::Impl {
         grid_vertex_count = static_cast<int>(verts.size());
     }
 
+    // Packs interleaved MeshVertex data (same layout for static and dynamic meshes).
+    static void fill_mesh_vertices(const float* pos, const float* nrm, const float* uv, int n,
+                                   MeshVertex* out) {
+        for (int i = 0; i < n; ++i) {
+            MeshVertex& v = out[i];
+            v.pos[0] = pos[i * 3 + 0];
+            v.pos[1] = pos[i * 3 + 1];
+            v.pos[2] = pos[i * 3 + 2];
+            if (nrm != nullptr) {
+                v.nrm[0] = nrm[i * 3 + 0];
+                v.nrm[1] = nrm[i * 3 + 1];
+                v.nrm[2] = nrm[i * 3 + 2];
+            } else {
+                v.nrm[0] = v.nrm[1] = v.nrm[2] = 0.0f;
+            }
+            if (uv != nullptr) {
+                v.uv[0] = uv[i * 2 + 0];
+                v.uv[1] = uv[i * 2 + 1];
+            } else {
+                v.uv[0] = v.uv[1] = 0.0f;
+            }
+        }
+    }
+
+    // Snapshot of the vertex data currently uploaded (or due for upload) for `g`: deformed frame
+    // data when present, else rest-pose MSH data.  Dynamic vertex buffers are created with
+    // CPU_ACCESS_WRITE only, so the shadow comes from this CPU copy instead of Map(READ).
+    bool build_mesh_vertices(const GpuMesh& g, std::vector<MeshVertex>& out) const {
+        const int n = g.vertex_count;
+        if (n <= 0 || g.mesh_index < 0) return false;
+        const std::size_t mi = static_cast<std::size_t>(g.mesh_index);
+        const std::size_t n3 = static_cast<std::size_t>(n) * 3u;
+        const std::size_t n2 = static_cast<std::size_t>(n) * 2u;
+        const DeformedMesh* d = (mi < deformed.size()) ? &deformed[mi] : nullptr;
+        const Mesh* rest = (msh != nullptr && mi < msh->meshes.size()) ? &msh->meshes[mi] : nullptr;
+        const float* pos = nullptr;
+        const float* nrm = nullptr;
+        const float* uv = nullptr;
+        if (d != nullptr) {
+            if (d->positions.size() >= n3) pos = d->positions.data();
+            if (d->normals.size() >= n3) nrm = d->normals.data();
+            if (d->uvs.size() >= n2) uv = d->uvs.data();
+        }
+        if (rest != nullptr) {
+            if (pos == nullptr && rest->data.vertexData.size() >= n3) pos = rest->data.vertexData.data();
+            if (nrm == nullptr && rest->data.normalData.size() >= n3) nrm = rest->data.normalData.data();
+            if (uv == nullptr && rest->data.uvData.size() >= n2) uv = rest->data.uvData.data();
+        }
+        if (pos == nullptr) return false;
+        out.resize(static_cast<std::size_t>(n));
+        fill_mesh_vertices(pos, nrm, uv, n, out.data());
+        return true;
+    }
+
     void upload_vertices() {
         for (GpuMesh& g : meshes) {
-            if (g.vb == nullptr || g.mesh_index < 0 ||
-                static_cast<std::size_t>(g.mesh_index) >= deformed.size()) {
-                continue;
-            }
-            const DeformedMesh& d = deformed[static_cast<std::size_t>(g.mesh_index)];
+            if (g.vb == nullptr || g.vertex_count <= 0) continue;
             const int n = g.vertex_count;
-            if (n <= 0 || d.positions.size() < static_cast<std::size_t>(n) * 3u) continue;
-            vertex_scratch.resize(static_cast<std::size_t>(n));
-            MeshVertex* out = vertex_scratch.data();
-            const float* pos = d.positions.data();
-            const float* nrm =
-                (d.normals.size() >= static_cast<std::size_t>(n) * 3u) ? d.normals.data() : nullptr;
-            const float* uv =
-                (d.uvs.size() >= static_cast<std::size_t>(n) * 2u) ? d.uvs.data() : nullptr;
-            for (int i = 0; i < n; ++i) {
-                MeshVertex& v = out[i];
-                v.pos[0] = pos[i * 3 + 0];
-                v.pos[1] = pos[i * 3 + 1];
-                v.pos[2] = pos[i * 3 + 2];
-                if (nrm != nullptr) {
-                    v.nrm[0] = nrm[i * 3 + 0];
-                    v.nrm[1] = nrm[i * 3 + 1];
-                    v.nrm[2] = nrm[i * 3 + 2];
-                } else {
-                    v.nrm[0] = v.nrm[1] = v.nrm[2] = 0.0f;
-                }
-                if (uv != nullptr) {
-                    v.uv[0] = uv[i * 2 + 0];
-                    v.uv[1] = uv[i * 2 + 1];
-                } else {
-                    v.uv[0] = v.uv[1] = 0.0f;
-                }
+            const MeshVertex* out = nullptr;
+            if (g.cpu_vb.has_value()) {
+                // Caller-owned dynamic mesh: never overwrite with deformed/REST data.
+                if (g.cpu_vb->size() != static_cast<std::size_t>(n)) continue;
+                out = g.cpu_vb->data();
+            } else {
+                if (g.mesh_index < 0 || static_cast<std::size_t>(g.mesh_index) >= deformed.size()) continue;
+                const DeformedMesh& d = deformed[static_cast<std::size_t>(g.mesh_index)];
+                if (d.positions.size() < static_cast<std::size_t>(n) * 3u) continue;
+                vertex_scratch.resize(static_cast<std::size_t>(n));
+                fill_mesh_vertices(d.positions.data(),
+                                   (d.normals.size() >= static_cast<std::size_t>(n) * 3u)
+                                       ? d.normals.data() : nullptr,
+                                   (d.uvs.size() >= static_cast<std::size_t>(n) * 2u)
+                                       ? d.uvs.data() : nullptr,
+                                   n, vertex_scratch.data());
+                out = vertex_scratch.data();
             }
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const HRESULT hr = context->Map(g.vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
@@ -2562,6 +2610,117 @@ bool MeshRenderer::set_scene(const Msh* msh, const Skn* skn, const Ani* ani, int
     m.frame = 0.0f;
     m.vertices_dirty = true;
     set_frame(0.0f);
+    return true;
+}
+
+bool MeshRenderer::set_dynamic_meshes(const std::vector<int>& mesh_indices) {
+    Impl& m = *impl_;
+    if (!m.initialized || m.context == nullptr || m.device == nullptr || !m.has_scene ||
+        m.msh == nullptr) {
+        m.error = "MeshRenderer::set_dynamic_meshes: no initialized mesh scene";
+        return false;
+    }
+    m.error.clear();
+    try {
+        // Validate all requested indices before allocating any shadow (all-or-nothing on a bad
+        // index), and deduplicate repeated indices.
+        std::vector<Impl::GpuMesh*> targets;
+        targets.reserve(mesh_indices.size());
+        for (int idx : mesh_indices) {
+            Impl::GpuMesh* found = nullptr;
+            for (Impl::GpuMesh& g : m.meshes) {
+                if (g.mesh_index == idx) {
+                    found = &g;
+                    break;
+                }
+            }
+            if (found == nullptr || found->vb == nullptr || found->vertex_count <= 0) {
+                m.error = "MeshRenderer::set_dynamic_meshes: no GPU mesh for index " +
+                          std::to_string(idx);
+                return false;
+            }
+            if (std::find(targets.begin(), targets.end(), found) == targets.end()) {
+                targets.push_back(found);
+            }
+        }
+        for (Impl::GpuMesh* g : targets) {
+            if (g->cpu_vb.has_value()) continue; // keep existing shadow / caller updates
+            std::vector<MeshVertex> shadow;
+            if (!m.build_mesh_vertices(*g, shadow)) {
+                m.error = "MeshRenderer::set_dynamic_meshes: cannot read vertices for index " +
+                          std::to_string(g->mesh_index);
+                return false;
+            }
+            g->cpu_vb = std::move(shadow);
+        }
+        // Flush the initial GPU contents for all meshes (shadows for dynamic ones, deformed data
+        // for the rest) and cue the next render to upload the shadows.
+        m.upload_vertices();
+        return m.error.empty();
+    } catch (const std::exception& e) {
+        m.error = std::string("MeshRenderer::set_dynamic_meshes: ") + e.what();
+        return false;
+    } catch (...) {
+        m.error = "MeshRenderer::set_dynamic_meshes: unexpected error";
+        return false;
+    }
+}
+
+bool MeshRenderer::update_dynamic_mesh(int mesh_index, std::uint32_t vertex_offset,
+                                       std::uint32_t vertex_count,
+                                       const DynamicMeshVertex* vertices) {
+    Impl& m = *impl_;
+    auto fail = [&](const std::string& msg) {
+        m.error = msg;
+        return false;
+    };
+    if (!m.initialized || m.context == nullptr || m.device == nullptr) {
+        return fail("MeshRenderer::update_dynamic_mesh: init() not called");
+    }
+    if (vertices == nullptr) {
+        return fail("MeshRenderer::update_dynamic_mesh: vertices is null");
+    }
+    Impl::GpuMesh* g = nullptr;
+    for (Impl::GpuMesh& candidate : m.meshes) {
+        if (candidate.mesh_index == mesh_index) {
+            g = &candidate;
+            break;
+        }
+    }
+    if (g == nullptr || g->vb == nullptr) {
+        return fail("MeshRenderer::update_dynamic_mesh: no GPU mesh for index " +
+                    std::to_string(mesh_index));
+    }
+    if (!g->cpu_vb.has_value()) {
+        return fail("MeshRenderer::update_dynamic_mesh: mesh index " + std::to_string(mesh_index) +
+                    " is not dynamic");
+    }
+    std::vector<MeshVertex>& shadow = *g->cpu_vb;
+    const std::uint32_t total = static_cast<std::uint32_t>(g->vertex_count);
+    if (g->vertex_count <= 0 || shadow.size() != static_cast<std::size_t>(total) ||
+        vertex_offset > total || vertex_count > total - vertex_offset) {
+        return fail("MeshRenderer::update_dynamic_mesh: vertex range out of bounds for index " +
+                    std::to_string(mesh_index));
+    }
+    if (vertex_count == 0) {
+        m.error.clear();
+        return true;
+    }
+    // Map before touching the shadow so a Map failure leaves shadow and GPU in sync.
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const HRESULT hr = m.context->Map(g->vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr) || mapped.pData == nullptr) {
+        return fail(hr_string("Map(dynamic vertex buffer)", hr));
+    }
+    MeshVertex* dst = shadow.data() + vertex_offset;
+    for (std::uint32_t i = 0; i < vertex_count; ++i) {
+        std::memcpy(dst[i].pos, vertices[i].pos, sizeof(dst[i].pos));
+        std::memcpy(dst[i].nrm, vertices[i].nrm, sizeof(dst[i].nrm));
+        std::memcpy(dst[i].uv, vertices[i].uv, sizeof(dst[i].uv));
+    }
+    std::memcpy(mapped.pData, shadow.data(), shadow.size() * sizeof(MeshVertex));
+    m.context->Unmap(g->vb, 0);
+    m.error.clear();
     return true;
 }
 

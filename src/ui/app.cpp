@@ -344,6 +344,7 @@ bool DntApp::wantsContinuousFrames() const {
     if (m_kind == ViewerKind::Mesh && m_meshPlaying) return true;
     if (m_kind == ViewerKind::Act && m_meshPlaying) return true;
     if (m_etPropPreview && m_meshPlaying) return true;
+    if (m_kind == ViewerKind::EtWorld && m_etWorldAnimateProps && !m_etPropPreview) return true;
     return false;
 }
 
@@ -505,6 +506,8 @@ void DntApp::clearViewer() {
     m_etWorldShowEvents = false;
     m_etWorldShowDecals = false;
     m_etWorldShowNavmesh = false;
+    m_etWorldShowTriggers = false;
+    m_etWorldAnimateProps = false;
     m_etWorldSceneDirty = true;
     m_etWorldCameraNeedsReset = true;
     m_etAnimatedProps.clear();
@@ -1924,6 +1927,9 @@ bool DntApp::openEtWorld(std::vector<std::uint8_t>&, const std::string& fullPath
     m_etWorldShowEvents = false;
     m_etWorldShowDecals = false;
     m_etWorldShowNavmesh = false;
+    m_etWorldShowTriggers = false;
+    m_etWorldAnimateProps = false;
+    m_meshGrid = false; // EtWorld map/grid preview: no reference grid by default (mesh/ACT viewers keep it ON)
     return loadEtWorldGrid(gridName);
 }
 
@@ -2247,6 +2253,9 @@ void DntApp::rebuildEtWorldScene() {
     opts.show_event_areas = m_etWorldShowEvents;
     opts.show_decals = m_etWorldShowDecals;
     opts.show_navmesh = m_etWorldShowNavmesh;
+    opts.show_triggers = m_etWorldShowTriggers;
+    opts.animate_props = m_etWorldAnimateProps && !m_etPropPreview;
+    opts.prop_table = m_propTable ? &*m_propTable : nullptr;
     dnt::viewers::EtWorldScene scene;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
@@ -2271,6 +2280,17 @@ void DntApp::rebuildEtWorldScene() {
     if (!m_meshRenderer.set_terrain(m_etWorldScene.terrain, texProvider)) {
         dntui::app_log().error("EtWorld renderer terrain failed: %s", m_meshRenderer.last_error().c_str());
     }
+    if (!m_etWorldScene.dynamic_slots.empty()) {
+        std::vector<int> indices;
+        indices.reserve(m_etWorldScene.dynamic_slots.size());
+        for (const auto& slot : m_etWorldScene.dynamic_slots) indices.push_back(slot.mesh_index);
+        m_meshRenderer.set_dynamic_meshes(indices);
+        dnt::viewers::update_etworld_animated(m_etWorldScene, 0.0f);
+        for (const auto& slot : m_etWorldScene.dynamic_slots) {
+            m_meshRenderer.update_dynamic_mesh(slot.mesh_index, slot.vertex_offset, slot.vertex_count, slot.vertices.data());
+        }
+        m_etWorldAnimStart = std::chrono::steady_clock::now();
+    }
     // MeshRenderer copies the scene and uploads terrain/textures synchronously; release the CPU
     // staging copies so large maps (sainthaven: 1,478 props, 256 terrain blocks) don't keep both.
     m_etWorldScene.msh = dnt::viewers::Msh{};
@@ -2293,18 +2313,21 @@ void DntApp::rebuildEtWorldScene() {
                   m_etWorld->grid.grid_height, st.terrain_blocks, st.terrain_triangles, st.props_loaded, st.props_total,
                   st.props_missing_asset, st.props_failed, st.water_planes, st.river_count, st.river_quads,
                   st.textures_resolved, st.textures_resolved + st.textures_missing);
-    if (st.event_area_overlays || st.decal_overlays || st.navmesh_cells) {
-        char extra[192];
-        std::snprintf(extra, sizeof(extra), " | overlays: events %d, decals %d, navmesh %d cells",
-                      st.event_area_overlays, st.decal_overlays, st.navmesh_cells);
+    if (st.event_area_overlays || st.trigger_boxes || st.decal_overlays || st.navmesh_cells || st.props_animated_loaded) {
+        char extra[256];
+        std::snprintf(extra, sizeof(extra), " | overlays: events %d, triggers %d (%d refs), decals %d, navmesh %d cells | animated props %d/%d (%d skins)",
+                      st.event_area_overlays, st.trigger_boxes, st.trigger_refs_matched, st.decal_overlays,
+                      st.navmesh_cells, st.props_animated_loaded, st.props_animated, st.animated_prop_skins);
         std::strncat(buf, extra, sizeof(buf) - std::strlen(buf) - 1);
     }
     m_etWorldSummary = buf;
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    dntui::app_log().info("EtWorld scene: %d terrain blocks (%d verts), %d/%d props, water %d (+%d rivers), alpha %d, overlays %d/%d/%d, textures %d/%d, %lld ms",
-                          st.terrain_blocks, st.terrain_vertices, st.props_loaded, st.props_total, st.water_planes,
-                          st.river_count, st.water_alpha_textures, st.event_area_overlays, st.decal_overlays,
-                          st.navmesh_cells, st.textures_resolved, st.textures_resolved + st.textures_missing, ms);
+    dntui::app_log().info("EtWorld scene: %d terrain blocks (%d verts), %d/%d props (animated %d/%d, %d skins), water %d (+%d rivers), alpha %d, overlays %d/%d/%d/%d, textures %d/%d, %lld ms",
+                          st.terrain_blocks, st.terrain_vertices, st.props_loaded, st.props_total,
+                          st.props_animated_loaded, st.props_animated, st.animated_prop_skins,
+                          st.water_planes, st.river_count, st.water_alpha_textures, st.event_area_overlays,
+                          st.trigger_boxes, st.decal_overlays, st.navmesh_cells,
+                          st.textures_resolved, st.textures_resolved + st.textures_missing, ms);
 }
 
 void DntApp::drawEtWorldCanvas() {
@@ -2318,6 +2341,15 @@ void DntApp::drawEtWorldCanvas() {
     if (!m_meshRenderer.resize(w, h)) {
         ImGui::TextUnformatted(("MeshRenderer resize failed: " + m_meshRenderer.last_error()).c_str());
         return;
+    }
+    if (!m_etWorldScene.dynamic_slots.empty() && m_etWorldAnimateProps) {
+        const float frame60 = static_cast<float>(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - m_etWorldAnimStart).count() * 60.0);
+        if (dnt::viewers::update_etworld_animated(m_etWorldScene, frame60)) {
+            for (const auto& slot : m_etWorldScene.dynamic_slots) {
+                m_meshRenderer.update_dynamic_mesh(slot.mesh_index, slot.vertex_offset, slot.vertex_count, slot.vertices.data());
+            }
+        }
     }
     m_meshRenderer.set_wireframe(m_meshWire);
     m_meshRenderer.set_show_grid(m_meshGrid);
@@ -2435,6 +2467,16 @@ void DntApp::drawEtWorldViewer() {
         ImGui::SameLine();
         if (ImGui::Checkbox("Navmesh", &m_etWorldShowNavmesh)) m_etWorldSceneDirty = true;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Faint navigation.ini triangle overlay");
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Triggers", &m_etWorldShowTriggers)) m_etWorldSceneDirty = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Trigger hitboxes associated with EventArea/Trigger.ini regions");
+        if (!m_etPropPreview) {
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Animate props", &m_etWorldAnimateProps)) m_etWorldSceneDirty = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Animate all proptable.dnt ActProp instances in the world at 60 fps (CPU skinning)");
+            }
+        }
         if (!m_etAnimatedProps.empty()) {
             int pendingProp = -2; // -2 = none, -1 = back to map, >=0 = prop choice
             std::string propLabel = "Animate prop (" + std::to_string(m_etAnimatedProps.size()) + ")...";

@@ -56,10 +56,12 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
     dump.
 - **EtWorld map/grid viewer**
   - `mapdata\Infomation` or any `mapdata\grid\<grid>\GridInfo.ini` opens in a Preview/Structure viewer:
-    4-layer textured terrain blocks, static SKN/MSH props placed with the client transform, water planes with
-    generated alpha texture and river strips, optional Event Area / Decal / Navmesh overlays, a
-    `proptable.dnt`-driven **Animate prop** preview (ANI + ACT FX + audio) and a filterable grid picker
+    4-layer textured terrain blocks, SKN/MSH props placed with the client transform (with an optional
+    full-world **Animate props** mode: 60 fps `proptable.dnt`-driven ANI/ACT CPU skinning), water planes with
+    generated alpha texture and river strips, optional Event Area / **Trigger hitbox** / Decal / Navmesh
+    overlays, a single-prop **Animate prop** preview (ANI + ACT FX + audio) and a filterable grid picker
     across all 1,069 client grids; Structure lists terrain, props, event areas, sound, decals and triggers.
+    The reference grid is OFF by default for EtWorld views (mesh/ACT viewers keep it ON).
     Camera matches the 3D viewer (orbit/look/pan/zoom/WASD/QE/F reset).
 - **Stage `.ini` viewer**
   - Binary sector `.ini` files (`default`, `grasstable`, `colbuild`, `navigation`, `copyinfo`) are shown as

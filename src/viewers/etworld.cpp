@@ -751,10 +751,18 @@ bool parse_et_trigger_info(std::span<const std::uint8_t> bytes, std::vector<EtTr
                     std::string script;
                     std::int32_t param_count = 0;
                     if (!r.str(script) || !r.i32(param_count)) return fail(error, "Trigger.ini element script: " + r.error);
+                    if (!script.empty()) obj.scripts.push_back(script);
                     if (param_count < 0 || param_count > 100000) return fail(error, "Trigger.ini invalid param count");
                     for (std::int32_t pi = 0; pi < param_count; ++pi) {
                         std::int32_t ptype = 0, psize = 0;
                         if (!r.i32(ptype) || !r.i32(psize)) return fail(error, "Trigger.ini param: " + r.error);
+                        if (ptype == 6 && psize == 4) {
+                            // ParamTypeEnum::EventArea = 6: int32 EtEventArea::unique_id.
+                            std::int32_t areaUid = 0;
+                            if (!r.i32(areaUid)) return fail(error, "Trigger.ini EventArea param: " + r.error);
+                            obj.event_area_refs.push_back(areaUid);
+                            continue;
+                        }
                         if (psize < 0 || psize > 1'000'000 || !r.skip(static_cast<std::size_t>(psize))) {
                             return fail(error, "Trigger.ini param data: " + r.error);
                         }
@@ -762,6 +770,7 @@ bool parse_et_trigger_info(std::span<const std::uint8_t> bytes, std::vector<EtTr
                 } else if (script_type == 1) {
                     std::string custom;
                     if (!r.str(custom)) return fail(error, "Trigger.ini custom script: " + r.error);
+                    if (!custom.empty()) obj.scripts.push_back(custom);
                 }
             }
         }
@@ -1095,9 +1104,10 @@ std::string build_etworld_text(const EtWorld& world, const std::string& display_
             text += buf;
             for (std::size_t i = 0; i < sec.triggers.size() && i < 500; ++i) {
                 const EtTriggerObject& tg = sec.triggers[i];
-                std::snprintf(buf, sizeof(buf), "    [%zu] %s / %s | cond %d action %d event %d%s%s%s\n", i,
-                              tg.category.c_str(), tg.name.c_str(), tg.condition_count, tg.action_count,
-                              tg.event_count, tg.repeat ? " | repeat" : "", tg.description.empty() ? "" : " | ",
+                std::snprintf(buf, sizeof(buf), "    [%zu] %s / %s | cond %d action %d event %d | area refs %zu | scripts %zu%s%s%s\n",
+                              i, tg.category.c_str(), tg.name.c_str(), tg.condition_count, tg.action_count,
+                              tg.event_count, tg.event_area_refs.size(), tg.scripts.size(),
+                              tg.repeat ? " | repeat" : "", tg.description.empty() ? "" : " | ",
                               tg.description.c_str());
                 text += buf;
             }

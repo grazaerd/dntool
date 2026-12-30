@@ -328,6 +328,9 @@ private:
     bool m_etWorldShowEvents = false;
     bool m_etWorldShowDecals = false;
     bool m_etWorldShowNavmesh = false;
+    bool m_etWorldShowTriggers = false;
+    bool m_etWorldAnimateProps = false;
+    std::chrono::steady_clock::time_point m_etWorldAnimStart{};
     bool m_etWorldSceneDirty = true;
     bool m_etWorldCameraNeedsReset = true;
     std::optional<dnt::viewers::PropTable> m_propTable;

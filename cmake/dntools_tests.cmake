@@ -270,6 +270,11 @@ dnt_add_test_target(etworld_test
         ${DNT_TESTS_ROOT}/etworld_test.cpp
         ${DNT_TESTS_SRC}/viewers/etworld.cpp
         ${DNT_TESTS_SRC}/viewers/etworld_scene.cpp
+        ${DNT_TESTS_SRC}/viewers/prop_table.cpp
+        ${DNT_TESTS_SRC}/dnt/dnt_table.cpp
+        ${DNT_TESTS_SRC}/viewers/act.cpp
+        ${DNT_TESTS_SRC}/viewers/act_library.cpp
+        ${DNT_TESTS_SRC}/viewers/ani.cpp
         ${DNT_TESTS_SRC}/viewers/msh.cpp
         ${DNT_TESTS_SRC}/viewers/skn.cpp
         ${DNT_TESTS_SRC}/viewers/material.cpp
