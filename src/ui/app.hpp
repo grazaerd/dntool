@@ -207,6 +207,8 @@ private:
 
     // Files
     void drawFileTreeDir(const DirNode& dir, const std::string& pathPrefix);
+    void startPakEncScan();
+    void cancelPakEncScan();
     void updateFilterResults();
     // Filtered tree (keeps the directory hierarchy for search results)
     struct FilterNode {
@@ -285,6 +287,20 @@ private:
     std::atomic<bool> m_relationsReady{false};
     // Background DNT search / export job (UI-thread ownership of m_table/m_view; worker gets a
     // read-only DntView copy). clearViewer/loadPaks join m_dntThread before touching the table.
+    // Per-PAK EwAF256 encryption statistics (Files panel "Info" popup), computed in background.
+    struct PakEncInfo {
+        std::string name;
+        std::size_t files = 0;
+        std::size_t encrypted = 0;
+        std::atomic<bool> done{false};
+    };
+    std::unique_ptr<PakEncInfo[]> m_pakEncStats;
+    std::size_t m_pakEncCount = 0;
+    std::atomic<bool> m_pakEncScanRunning{false};
+    std::atomic<bool> m_pakEncCancel{false};
+    std::atomic<std::size_t> m_pakEncScanDone{0};
+    std::thread m_pakEncThread;
+
     std::thread m_dntThread;
     std::atomic<bool> m_dntJobRunning{false};
     std::atomic<bool> m_dntCancel{false};

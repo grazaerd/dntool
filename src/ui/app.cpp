@@ -299,6 +299,7 @@ std::vector<std::uint8_t> DntApp::readAssetBytes(const std::string& rawName) con
 }
 
 DntApp::~DntApp() {
+    cancelPakEncScan();
     stopAniIndexing();
     cancelDntJob();
     m_openGen.fetch_add(1);
@@ -365,6 +366,7 @@ void DntApp::openFolderDialog() {
 }
 
 void DntApp::closeAll() {
+    cancelPakEncScan();
     if (jobRunning()) {
         dntui::app_log().warn("Cannot close PAKs while a pack/repack job is running");
         return;
@@ -392,6 +394,7 @@ void DntApp::closeAll() {
 
 void DntApp::loadPaks(const std::vector<std::string>& paths) {
     DNTOOLS_TRACY_ZONE_N("App.loadPaks");
+    cancelPakEncScan();
     if (jobRunning()) {
         dntui::app_log().warn("Cannot change loaded PAKs while a pack/repack job is running");
         return;
@@ -4119,6 +4122,72 @@ void DntApp::startExtractJob(std::vector<std::pair<std::string, EntryRef>> items
 // Panel drawing
 // ---------------------------------------------------------------------------
 
+void DntApp::cancelPakEncScan() {
+    m_pakEncCancel.store(true);
+    if (m_pakEncThread.joinable()) m_pakEncThread.join();
+    m_pakEncStats.reset();
+    m_pakEncCount = 0;
+    m_pakEncScanRunning.store(false);
+    m_pakEncScanDone.store(0);
+}
+
+// Counts EwAF256-encrypted effective files per PAK using 16-byte header probes (8 worker threads).
+// This touches ~0.4-1 s worth of I/O for all 32 client PAKs; batched 64 KiB reads would be ~75 s.
+void DntApp::startPakEncScan() {
+    if (m_pakEncScanRunning.load() || m_workspace.empty() || m_pakEncStats) return;
+    const std::size_t count = m_workspace.pakCount();
+    m_pakEncStats.reset(new PakEncInfo[count]);
+    m_pakEncCount = count;
+    for (std::size_t i = 0; i < count; ++i) {
+        m_pakEncStats[i].name = m_workspace.pakNames()[i];
+    }
+    m_pakEncCancel.store(false);
+    m_pakEncScanDone.store(0);
+    m_pakEncScanRunning.store(true);
+    const auto t0 = std::chrono::steady_clock::now();
+    m_pakEncThread = std::thread([this, t0]() {
+        std::atomic<std::size_t> next{0};
+        const unsigned workers = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+        auto worker = [&]() {
+            for (;;) {
+                const std::size_t pi = next.fetch_add(1, std::memory_order_relaxed);
+                if (pi >= m_pakEncCount || m_pakEncCancel.load(std::memory_order_relaxed)) break;
+                const pak::PakFile* pf = m_workspace.pakFile(static_cast<int>(pi));
+                PakEncInfo& out = m_pakEncStats[pi];
+                if (pf) {
+                    std::size_t files = 0, enc = 0;
+                    for (std::size_t idx : pf->effectiveEntryIndices()) {
+                        const pak::Entry& e = pf->entry(idx);
+                        if (e.isTombstone()) continue;
+                        ++files;
+                        if (pf->isEncrypted(e)) ++enc;
+                    }
+                    out.files = files;
+                    out.encrypted = enc;
+                }
+                out.done = true;
+                m_pakEncScanDone.fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1);
+        for (unsigned w = 0; w + 1 < workers; ++w) pool.emplace_back(worker);
+        worker();
+        for (auto& w : pool) w.join();
+        if (!m_pakEncCancel.load()) {
+            std::size_t total = 0, encrypted = 0;
+            for (std::size_t i = 0; i < m_pakEncCount; ++i) {
+                total += m_pakEncStats[i].files;
+                encrypted += m_pakEncStats[i].encrypted;
+            }
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            dntui::app_log().info("Encryption scan: %zu/%zu files (%.2f%%) in %lld ms", encrypted, total,
+                                  total ? 100.0 * static_cast<double>(encrypted) / static_cast<double>(total) : 0.0, ms);
+        }
+        m_pakEncScanRunning.store(false);
+    });
+}
+
 void DntApp::drawFilesPanel() {
     DNTOOLS_TRACY_ZONE_N("UI.drawFilesPanel");
     // NOTE: no action-button row here: Open/Folder/Pack/Repack/Close live in the main toolbar
@@ -4190,6 +4259,47 @@ void DntApp::drawFilesPanel() {
         ImGui::SameLine();
         if (ImGui::Button("Extensions...")) ImGui::OpenPopup("##ext_stats");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show total file count for each extension (click one to filter)");
+        ImGui::SameLine();
+        if (ImGui::Button("Info")) {
+            ImGui::OpenPopup("##pak_info");
+            startPakEncScan();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Per-PAK EwAF256 encryption percentage");
+        if (ImGui::BeginPopup("##pak_info")) {
+            const bool scanning = m_pakEncScanRunning.load();
+            std::size_t total = 0, encrypted = 0;
+            for (std::size_t i = 0; i < m_pakEncCount; ++i) {
+                total += m_pakEncStats[i].files;
+                encrypted += m_pakEncStats[i].encrypted;
+            }
+            ImGui::TextUnformatted("EwAF256 encryption by PAK");
+            ImGui::Separator();
+            if (scanning) {
+                ImGui::TextDisabled("Scanning %zu / %zu PAKs...", m_pakEncScanDone.load(), m_pakEncCount);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Cancel")) m_pakEncCancel.store(true);
+            } else if (m_pakEncStats) {
+                ImGui::Text("%zu / %zu files (%.2f%%)", encrypted, total,
+                            total ? 100.0 * static_cast<double>(encrypted) / static_cast<double>(total) : 0.0);
+            }
+            ImGui::Separator();
+            ImGui::SetNextWindowScroll(ImVec2(0.0f, 0.0f)); // start at Resource00, not at the bottom
+            ImGui::BeginChild("##pak_info_list", ImVec2(340.0f, 360.0f), false);
+            for (std::size_t i = 0; i < m_pakEncCount; ++i) {
+                const PakEncInfo& s = m_pakEncStats[i];
+                char line[256];
+                if (s.done) {
+                    std::snprintf(line, sizeof(line), "%-18s  %6.1f%%  (%zu / %zu)", s.name.c_str(),
+                                  s.files ? 100.0 * static_cast<double>(s.encrypted) / static_cast<double>(s.files) : 0.0,
+                                  s.encrypted, s.files);
+                } else {
+                    std::snprintf(line, sizeof(line), "%-18s  scanning...", s.name.c_str());
+                }
+                ImGui::TextUnformatted(line);
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
         if (ImGui::BeginPopup("##ext_stats")) {
             const auto& counts = m_workspace.extensionCounts();
             ImGui::TextDisabled("%zu files in %zu types", m_workspace.fileCount(), counts.size());
