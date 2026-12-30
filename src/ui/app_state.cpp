@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <emmintrin.h>
+#include <iterator>
 #include <memory>
 #include <thread>
 
@@ -90,11 +93,33 @@ bool isExtDntPath(std::string_view p, std::string& baseLower) {
     return true;
 }
 
+// Lemire-style SIMD byte scan: bulk-copy normalized paths and only run the scalar backslash
+// replacement loop when a '/' is actually present (client PAK paths use '\' exclusively).
+bool hasForwardSlash(std::string_view s) {
+    const __m128i slash = _mm_set1_epi8('/');
+    std::size_t j = 0;
+    for (; j + 16 <= s.size(); j += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data() + j));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, slash)) != 0) return true;
+    }
+    for (; j < s.size(); ++j) {
+        if (s[j] == '/') return true;
+    }
+    return false;
+}
+
 std::size_t hashKey(std::string_view key) {
-    std::uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : key) {
-        h ^= c;
-        h *= 1099511628211ull;
+    std::uint64_t h = 0x9E3779B97F4A7C15ull ^ static_cast<std::uint64_t>(key.size());
+    std::size_t i = 0;
+    for (; i + 8 <= key.size(); i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, key.data() + i, 8);
+        h ^= w;
+        h *= 0xBF58476D1CE4E5B9ull;
+    }
+    for (; i < key.size(); ++i) {
+        h ^= static_cast<unsigned char>(key[i]);
+        h *= 0x94D049BB133111EBull;
     }
     return static_cast<std::size_t>(h ^ (h >> 32));
 }
@@ -148,6 +173,7 @@ void Workspace::clear() {
     m_pakPaths.clear();
     m_paths.clear();
     m_refs.clear();
+    m_fileSizes.clear();
     m_byLowerPath.clear();
     m_baseHead.clear();
     m_baseNext.clear();
@@ -256,11 +282,24 @@ int Workspace::openPakFolder(const std::string& utf8Dir, std::string* error) {
     return openPaks(paths, error);
 }
 
+#ifdef DNTOOL_PROFILE_WS
+static double ws_ms(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+#define WS_TICK(label) do { std::fprintf(stderr, "WS_PROF %-24s %.1f ms\n", label, ws_ms(ws_t0)); } while (0)
+#define WS_STEP(label, t0) do { std::fprintf(stderr, "WS_PROF %-24s %.1f ms\n", label, ws_ms(t0)); } while (0)
+#else
+#define WS_TICK(label) do {} while (0)
+#define WS_STEP(label, t0) do {} while (0)
+#endif
+
 void Workspace::rebuildIndex() {
+    const auto ws_t0 = std::chrono::steady_clock::now();
     m_pakNames.clear();
     m_pakPaths.clear();
     m_paths.clear();
     m_refs.clear();
+    m_fileSizes.clear();
     m_byLowerPath.clear();
     m_baseHead.clear();
     m_baseNext.clear();
@@ -281,30 +320,114 @@ void Workspace::rebuildIndex() {
         m_totalBytes += lp.file.fileCount();
     }
 
-    // Collect the effective entries of every PAK (last-wins within a PAK, tombstones hidden) and
-    // deduplicate globally with last-PAK-wins. Instead of a string-keyed hash map plus a second
-    // copy of every path in m_paths, the raw records are sorted once; (pak, entry) order is the
-    // insertion order, so the greatest pair wins exactly like the previous map overwrite.
     struct RawEntry {
         std::string path;
         EntryRef ref;
     };
+    WS_TICK("paks+setup");
+    const auto ws_t1 = std::chrono::steady_clock::now();
+    std::vector<std::vector<RawEntry>> perPak(m_paks.size());
+    {
+        std::atomic<std::size_t> next{0};
+        constexpr int kWorkers = 4;
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers - 1);
+        auto worker = [&]() {
+            for (;;) {
+                const std::size_t pi = next.fetch_add(1, std::memory_order_relaxed);
+                if (pi >= m_paks.size()) break;
+                const pak::PakFile& f = m_paks[pi].file;
+                std::vector<RawEntry>& out = perPak[pi];
+                out.reserve(f.uniqueFileCount());
+                for (std::size_t idx : f.effectiveEntryIndices()) {
+                    const pak::Entry& e = f.entry(idx);
+                    if (e.isTombstone()) continue;
+                    std::string_view p = e.fullPath;
+                    while (!p.empty() && (p.front() == '\\' || p.front() == '/')) p.remove_prefix(1);
+                    if (p.empty()) continue;
+                    std::string path(p.size(), '\0');
+                    std::memcpy(path.data(), p.data(), p.size());
+                    if (hasForwardSlash(p)) {
+                        for (char& c : path) {
+                            if (c == '/') c = '\\';
+                        }
+                    }
+                    out.push_back({std::move(path), EntryRef{static_cast<int>(pi), static_cast<std::uint32_t>(idx)}});
+                }
+            }
+        };
+        for (int w = 0; w + 1 < kWorkers; ++w) workers.emplace_back(worker);
+        worker();
+        for (auto& w : workers) w.join();
+    }
+    std::size_t rawTotal = 0;
+    for (const auto& v : perPak) rawTotal += v.size();
     std::vector<RawEntry> raw;
-    raw.reserve(m_totalBytes);
-    for (int pi = 0; pi < static_cast<int>(m_paks.size()); ++pi) {
-        const pak::PakFile& f = m_paks[static_cast<std::size_t>(pi)].file;
-        std::vector<std::size_t> eff = f.effectiveEntryIndices();
-        for (std::size_t idx : eff) {
-            const pak::Entry& e = f.entry(idx);
-            if (e.isTombstone()) continue;
-            std::string path = normalizePath(e.fullPath);
-            if (path.empty()) continue;
-            raw.push_back({std::move(path), EntryRef{pi, static_cast<std::uint32_t>(idx)}});
+    raw.reserve(rawTotal);
+    for (auto& v : perPak) {
+        raw.insert(raw.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));
+    }
+    std::vector<std::vector<RawEntry>>().swap(perPak);
+    WS_STEP("collect raw", ws_t1);
+    const auto ws_t2 = std::chrono::steady_clock::now();
+    // 4-way parallel sort + merge: path comparisons dominate rebuildIndex (~46 ms single-threaded
+    // on 32 client PAKs), and the chunks are disjoint so no locking is needed.
+    {
+        const auto cmp = [](const RawEntry& a, const RawEntry& b) { return a.path < b.path; };
+        constexpr int kThreads = 4;
+        if (raw.size() >= 32768) {
+            std::size_t b[kThreads + 1] = {0};
+            for (int t = 1; t < kThreads; ++t) b[t] = raw.size() * static_cast<std::size_t>(t) / kThreads;
+            b[kThreads] = raw.size();
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads - 1);
+            for (int t = 0; t + 1 < kThreads; ++t) {
+                workers.emplace_back([&, t]() { std::sort(raw.begin() + b[t], raw.begin() + b[t + 1], cmp); });
+            }
+            std::sort(raw.begin() + b[kThreads - 1], raw.end(), cmp);
+            for (auto& w : workers) w.join();
+            // Custom move-merge: std::merge copy-assigns std::string (allocating 313k buffers),
+            // while moving already-sorted elements costs only pointer swaps.
+            std::vector<RawEntry> buf(raw.size());
+            std::vector<RawEntry>* src = &raw;
+            std::vector<RawEntry>* dst = &buf;
+            auto merge_move = [&](std::vector<RawEntry>& s, std::size_t a0, std::size_t a1,
+                                  std::size_t c0, std::size_t c1, std::vector<RawEntry>& d,
+                                  std::size_t d0) {
+                std::size_t out = d0;
+                while (a0 < a1 && c0 < c1) {
+                    d[out++] = cmp(s[a0], s[c0]) ? std::move(s[a0++]) : std::move(s[c0++]);
+                }
+                while (a0 < a1) d[out++] = std::move(s[a0++]);
+                while (c0 < c1) d[out++] = std::move(s[c0++]);
+            };
+            std::vector<std::size_t> bounds(b, b + kThreads + 1);
+            while (bounds.size() > 2) {
+                std::vector<std::size_t> next;
+                next.push_back(0);
+                for (std::size_t r = 0; r + 1 < bounds.size(); r += 2) {
+                    merge_move(*src, bounds[r], bounds[r + 1], bounds[r + 1], bounds[r + 2], *dst, bounds[r]);
+                    next.push_back(bounds[r + 2]);
+                }
+                if (bounds.size() % 2 == 0) {
+                    // Odd trailing run: copy/move as-is into the same offset.
+                    const std::size_t last = bounds.back();
+                    for (std::size_t k = next.back(); k < last; ++k) (*dst)[k] = std::move((*src)[k]);
+                    next.push_back(last);
+                }
+                bounds = std::move(next);
+                std::swap(src, dst);
+            }
+            if (src != &raw) raw = std::move(buf);
+        } else {
+            std::sort(raw.begin(), raw.end(), cmp);
         }
     }
-    std::sort(raw.begin(), raw.end(), [](const RawEntry& a, const RawEntry& b) { return a.path < b.path; });
+    WS_STEP("sort raw", ws_t2);
+    const auto ws_t3 = std::chrono::steady_clock::now();
     m_paths.reserve(raw.size());
     m_refs.reserve(raw.size());
+    m_fileSizes.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size();) {
         std::size_t j = i + 1;
         std::size_t best = i;
@@ -314,12 +437,17 @@ void Workspace::rebuildIndex() {
             if (r.pak > b.pak || (r.pak == b.pak && r.entry > b.entry)) best = j;
             ++j;
         }
+        const EntryRef bestRef = raw[best].ref;
+        const pak::Entry* bestEntry = entry(bestRef);
         m_paths.push_back(std::move(raw[best].path));
-        m_refs.push_back(raw[best].ref);
+        m_refs.push_back(bestRef);
+        m_fileSizes.push_back(bestEntry ? bestEntry->decompressedSize : 0u);
         i = j;
     }
     std::vector<RawEntry>().swap(raw);
 
+    WS_STEP("dedup", ws_t3);
+    const auto ws_t4 = std::chrono::steady_clock::now();
     // Extension histogram table over the effective files: ".ext" (lower-case) or the file name
     // for extension-less files. Filled while the lowercase blob is built (the extension key is
     // just a slice of the already-lowercased path), so no per-file temporary string is needed.
@@ -355,6 +483,7 @@ void Workspace::rebuildIndex() {
         ++usedExt;
     };
 
+    const auto ws_t6 = std::chrono::steady_clock::now();
     // Lowercase-path index + basename hash chains (uint32 path indices).
     // Lowercase the paths once into a contiguous blob, sort the lowercase-path index with
     // std::string_view::compare (memcmp over the already-lowercased bytes), then build the
@@ -373,15 +502,36 @@ void Workspace::rebuildIndex() {
             m_byLowerPath[i] = static_cast<std::uint32_t>(i);
             lowerOff[i] = static_cast<std::uint32_t>(off);
             const std::string& p = m_paths[i];
+            const std::size_t len = p.size();
+            char* dst = lower.get() + off;
+            std::memcpy(dst, p.data(), len);
+            // Client PAK paths are already lower-case; bulk-copy and use SSE2 to detect any
+            // upper-case bytes or the last '\' (base-name start) 16 bytes at a time.
+            const __m128i gtA = _mm_set1_epi8('A' - 1);
+            const __m128i ltZ = _mm_set1_epi8('Z' + 1);
+            const __m128i slash = _mm_set1_epi8('\\');
+            bool hasUpper = false;
             std::uint32_t base = 0;
-            for (std::size_t j = 0; j < p.size(); ++j) {
-                unsigned char c = static_cast<unsigned char>(p[j]);
-                if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
-                lower[off + j] = static_cast<char>(c);
+            std::size_t j = 0;
+            for (; j + 16 <= len; j += 16) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p.data() + j));
+                const __m128i up = _mm_and_si128(_mm_cmpgt_epi8(v, gtA), _mm_cmplt_epi8(v, ltZ));
+                if (_mm_movemask_epi8(up)) hasUpper = true;
+                const int sm = _mm_movemask_epi8(_mm_cmpeq_epi8(v, slash));
+                if (sm != 0) base = static_cast<std::uint32_t>(j + 32 - __builtin_clz(static_cast<unsigned>(sm)));
+            }
+            for (; j < len; ++j) {
+                const unsigned char c = static_cast<unsigned char>(p[j]);
+                if (c >= 'A' && c <= 'Z') hasUpper = true;
                 if (c == '\\') base = static_cast<std::uint32_t>(j + 1);
             }
+            if (hasUpper) {
+                for (std::size_t k = 0; k < len; ++k) {
+                    unsigned char c = static_cast<unsigned char>(dst[k]);
+                    if (c >= 'A' && c <= 'Z') dst[k] = static_cast<char>(c - 'A' + 'a');
+                }
+            }
             baseStart[i] = base;
-            const std::uint32_t len = static_cast<std::uint32_t>(p.size());
             const std::string_view lowerBase(lower.get() + off + base, len - base);
             const std::size_t dot = lowerBase.rfind('.');
             if (dot == std::string_view::npos || dot == 0) {
@@ -392,12 +542,15 @@ void Workspace::rebuildIndex() {
             }
             off += p.size();
         }
+        WS_STEP("lower blob+ext", ws_t4);
+        const auto ws_t5 = std::chrono::steady_clock::now();
         std::sort(m_byLowerPath.begin(), m_byLowerPath.end(), [&](std::uint32_t a, std::uint32_t b) {
             const std::string_view la(lower.get() + lowerOff[a], m_paths[a].size());
             const std::string_view lb(lower.get() + lowerOff[b], m_paths[b].size());
             const int c = la.compare(lb);
             return c < 0 || (c == 0 && a < b);
         });
+        WS_STEP("sort byLower", ws_t5);
         m_baseNext.assign(n, 0);
         std::size_t cap = 4;
         while (cap * 3 / 4 < n) cap <<= 1;
@@ -419,18 +572,22 @@ void Workspace::rebuildIndex() {
         }
     }
 
+    WS_STEP("base chains", ws_t6);
+    const auto ws_t7 = std::chrono::steady_clock::now();
     std::string baseBuf;
     for (std::size_t i = 0; i < m_paths.size(); ++i) {
         if (isExtDntPath(m_paths[i], baseBuf)) m_dntByBase[baseBuf].push_back(m_refs[i]);
     }
 
+    WS_STEP("dntByBase", ws_t7);
+    const auto ws_t8 = std::chrono::steady_clock::now();
     m_root = std::make_unique<DirNode>();
     m_root->name = "";
     std::size_t pos = 0;
-    buildTree(*m_root, pos, "");
-    std::sort(m_root->dirs.begin(), m_root->dirs.end(),
-              [](const std::unique_ptr<DirNode>& a, const std::unique_ptr<DirNode>& b) { return a->name < b->name; });
+    buildTree(*m_root, pos, {});
 
+    WS_STEP("buildTree", ws_t8);
+    const auto ws_t9 = std::chrono::steady_clock::now();
     m_extCounts.reserve(usedExt);
     for (ExtSlot& s : slots) {
         if (s.count != 0) m_extCounts.emplace_back(std::move(s.key), s.count);
@@ -441,13 +598,14 @@ void Workspace::rebuildIndex() {
         if (c != 0) return c < 0;
         return a.first < b.first;
     });
+    WS_TICK("extCounts");
 }
 
-void Workspace::buildTree(DirNode& dir, std::size_t& pos, const std::string& prefix) {
+void Workspace::buildTree(DirNode& dir, std::size_t& pos, std::string_view prefix) {
     const auto& paths = m_paths;
     while (pos < paths.size()) {
         const std::string& path = paths[pos];
-        if (path.size() <= prefix.size() || path.compare(0, prefix.size(), prefix) != 0) break;
+        if (path.size() <= prefix.size() || std::string_view(path).substr(0, prefix.size()) != prefix) break;
         const std::size_t sep = path.find('\\', prefix.size());
         if (sep == std::string::npos) {
             // File directly in this directory. Files arrive in sorted path order, and all files
@@ -455,26 +613,24 @@ void Workspace::buildTree(DirNode& dir, std::size_t& pos, const std::string& pre
             FileNode fn;
             fn.name.assign(path, prefix.size(), std::string::npos);
             fn.ref = m_refs[pos];
-            const pak::Entry* e = entry(fn.ref);
-            fn.size = e ? e->decompressedSize : 0;
+            fn.size = m_fileSizes[pos];
             fn.encrypted = false; // computed lazily if needed; avoids 16-byte read per entry
             dir.files.push_back(std::move(fn));
             ++pos;
             continue;
         }
         const std::string dirName = path.substr(prefix.size(), sep - prefix.size());
-        const std::string childPrefix = prefix + dirName + "\\";
         auto child = std::make_unique<DirNode>();
         child->name = dirName;
         const std::size_t before = pos;
-        buildTree(*child, pos, childPrefix);
+        // Prefix view points into the stable m_paths[pos] string: no per-directory prefix copy.
+        buildTree(*child, pos, std::string_view(path).substr(0, sep + 1));
         if (pos == before) {
             // safety: avoid infinite loop on unexpected path shapes
             ++pos;
             continue;
         }
-        std::sort(child->dirs.begin(), child->dirs.end(),
-                  [](const std::unique_ptr<DirNode>& a, const std::unique_ptr<DirNode>& b) { return a->name < b->name; });
+        // Directories are discovered in sorted path order, so child->dirs is already name-sorted.
         dir.dirs.push_back(std::move(child));
     }
 }

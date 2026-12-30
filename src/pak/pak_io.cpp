@@ -490,10 +490,19 @@ const Entry* PakFile::findIgnoreCase(std::string_view fullPath) const {
 namespace {
 
 std::size_t hashPathBytes(std::string_view s) {
-    std::uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ull;
+    // Word-at-a-time multiply-shift hash (8 bytes/iteration instead of FNV's 1 byte/iteration);
+    // only used for open-addressed probing, so any uniform 64-bit hash preserves exact results.
+    std::uint64_t h = 0x9E3779B97F4A7C15ull ^ static_cast<std::uint64_t>(s.size());
+    std::size_t i = 0;
+    for (; i + 8 <= s.size(); i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, s.data() + i, 8);
+        h ^= w;
+        h *= 0xBF58476D1CE4E5B9ull;
+    }
+    for (; i < s.size(); ++i) {
+        h ^= static_cast<unsigned char>(s[i]);
+        h *= 0x94D049BB133111EBull;
     }
     return static_cast<std::size_t>(h ^ (h >> 32));
 }

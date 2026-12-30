@@ -98,13 +98,14 @@ private:
         pak::PakFile file;
     };
     void rebuildIndex();
-    void buildTree(DirNode& dir, std::size_t& pos, const std::string& prefix);
+    void buildTree(DirNode& dir, std::size_t& pos, std::string_view prefix);
 
     std::vector<LoadedPak> m_paks;
     std::vector<std::string> m_pakNames;
     std::vector<std::string> m_pakPaths;
     std::vector<std::string> m_paths;   // sorted unique paths (binary-search lookup)
     std::vector<EntryRef> m_refs;       // parallel to m_paths: effective entry for each path
+    std::vector<std::uint32_t> m_fileSizes; // parallel to m_paths: decompressedSize (avoids per-file PAK lookup in buildTree)
     std::unique_ptr<DirNode> m_root;
     std::vector<std::pair<std::string, std::size_t>> m_extCounts;
     std::map<std::string, std::vector<EntryRef>> m_dntByBase; // lower basename -> refs (resource\ext\*.dnt)
