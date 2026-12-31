@@ -28,6 +28,7 @@
 #include "ImWindow/ImwStatusBar.h"
 
 #include "app_state.hpp"
+#include "pak/pak_repacker.hpp"
 #include "dnt/dnt_export.hpp"
 #include "dnt/dnt_relations.hpp"
 #include "dnt/dnt_table.hpp"
@@ -78,7 +79,13 @@ public:
     void openFolderDialog();
     void closeAll();
     void requestPackDialog() { m_requestPackDialog = true; }
-    void requestRepackDialog() { m_requestRepackDialog = true; }
+    void requestRepackDialog() {
+        if (!pak::kRepackEnabled) {
+            dntui::app_log().warn("%s", pak::kRepackDisabledMessage);
+            return;
+        }
+        m_requestRepackDialog = true;
+    }
     // Deferred "Reset default layout" request (handled between frames by runApp so ImWindow
     // can rebuild the docking tree outside of a paint pass).
     void requestResetLayout() { m_requestResetLayout = true; }

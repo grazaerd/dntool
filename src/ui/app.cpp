@@ -197,7 +197,10 @@ public:
             if (ImGui::MenuItem("Open folder of PAKs...")) m_app->openFolderDialog();
             ImGui::Separator();
             if (ImGui::MenuItem("Pack folder...")) m_app->requestPackDialog();
-            if (ImGui::MenuItem("Repack / Strip encryption...")) m_app->requestRepackDialog();
+            ImGui::MenuItem("Repack / Strip encryption...", nullptr, false, pak::kRepackEnabled);
+            if (!pak::kRepackEnabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", pak::kRepackDisabledMessage);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Close all PAKs")) m_app->closeAll();
             if (ImGui::MenuItem("Exit")) m_app->requestExit();
@@ -234,7 +237,12 @@ public:
         ImGui::SameLine();
         if (ImGui::Button("Pack...")) m_app->requestPackDialog();
         ImGui::SameLine();
+        ImGui::BeginDisabled(!pak::kRepackEnabled);
         if (ImGui::Button("Repack...")) m_app->requestRepackDialog();
+        if (!pak::kRepackEnabled && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", pak::kRepackDisabledMessage);
+        }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Close All")) m_app->closeAll();
     }
@@ -3944,6 +3952,10 @@ void DntApp::startPackJob() {
 }
 
 void DntApp::startRepackJob() {
+    if (!pak::kRepackEnabled) {
+        dntui::app_log().warn("%s", pak::kRepackDisabledMessage);
+        return;
+    }
     if (jobRunning()) return;
     if (m_jobThread.joinable()) m_jobThread.join();
     const std::vector<std::string> inputs = m_repackInputs;
@@ -4785,6 +4797,7 @@ void DntApp::drawPackDialog() {
 }
 
 void DntApp::drawRepackDialog() {
+    if (!pak::kRepackEnabled) return;
     if (m_requestRepackDialog) {
         m_requestRepackDialog = false;
         m_jobLastMessage.clear();

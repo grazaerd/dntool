@@ -72,8 +72,10 @@ void printHelp(std::ostream& out) {
     out << "  pack [-l level] [-e] folder output.pak\n\tPacks a folder recursively into a .pak using libdeflate "
            "(level 0-12, default 12); -e wraps entries in EwAF256\n";
     out << "  repack [-l level] [-e] src... output.pak\n\tDecrypts EwAF256 entries and recompresses all subfiles "
-           "with libdeflate; -e re-encrypts. src may be .pak files or directories of .pak files\n";
-    out << "  strip-enc src... output.pak\n\tAlias for repack without encryption (removes EwAF256, level 12)\n";
+           "with zlib-turbo; -e re-encrypts. src may be .pak files or directories of .pak files"
+        << (kRepackEnabled ? "\n" : " (DISABLED)\n");
+    out << "  strip-enc src... output.pak\n\tAlias for repack without encryption (removes EwAF256, level 12)"
+        << (kRepackEnabled ? "\n" : " (DISABLED)\n");
     out << "  shaders file.dat [outDir]\n\tInspects/extracts compiled Dragon Nest shader packs (SHD0 DnShaders.dat, SHD1 DnShaders2.dat)\n";
 }
 
@@ -270,6 +272,10 @@ int cmdPack(const std::vector<std::string>& args, std::ostream& out, std::ostrea
 }
 
 int cmdRepack(const std::vector<std::string>& args, std::ostream& out, std::ostream& err, bool stripOnly) {
+    if (!kRepackEnabled) {
+        err << kRepackDisabledMessage << "\n";
+        return 1;
+    }
     int level = zlib::DEFAULT_LEVEL;
     bool encrypt = false;
     std::vector<std::string> positional;

@@ -833,3 +833,8 @@ Request: replace the PAK zlib codec with `icodywu/zlib-turbo` (zlib 1.4 API/ABI-
 - Repack dialog (`src/ui/app.cpp`): added **"Multi-threaded (uses all available CPU)"** checkbox, **default OFF** (single-threaded). Hover warning explains auto CPU+memory-aware worker selection (up to 16 threads), 100% CPU usage, ~25 MB/worker + batch buffers RAM increase, and automatic saving. `DntApp::startRepackJob` passes `workers = 0` when checked, `1` when unchecked, and logs the chosen worker count.
 - Persistence (`src/ui/persist.{hpp,cpp}`, `test/persist_test.cpp`): `PersistedState::repack_multi_thread` serialized as `viewer.repackMultiThread` (default `false`; legacy state files parse with default false), included in equality/roundtrip tests — **251 checks / 0 failed**. GUI verified default `false`, hover tooltip visible (`J:\Temp\opencode\repack_mt_hover.png`), toggle persisted `true` to `state.json`.
 - `ctest --test-dir build-release --output-on-failure` **37/37 passed**.
+
+## 49. Repack / strip-encryption disabled (2026-12-31)
+
+- Single switch `pak::kRepackEnabled = false` + `pak::kRepackDisabledMessage` in `src/pak/pak_repacker.hpp`. GUI Repack menu item and toolbar button are greyed out with a hover tooltip; `requestRepackDialog`, `startRepackJob` and `drawRepackDialog` are guarded. CLI `repack` / `strip-enc` (`src/pak/pak_tool.cpp`) print the disabled message and return 1; `help` marks both commands `(DISABLED)`.
+- Core `pak::repack` / `stripEncryption` implementation remains intact in tree (so library/CTest coverage is unaffected) and re-enables everything by flipping `kRepackEnabled` to `true`. Built clean (`dntools.exe`, `dntools-cli.exe`); no new tests run per request.

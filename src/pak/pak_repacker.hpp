@@ -11,6 +11,11 @@
 
 namespace pak {
 
+// Feature switch: repack / strip-encryption is disabled in both the GUI and CLI.
+// The implementation stays in tree; flipping this to true re-enables every entry point.
+inline constexpr bool kRepackEnabled = false;
+inline constexpr const char* kRepackDisabledMessage = "Repack / strip-encryption is currently disabled";
+
 // Result counters for packFolder / repack / stripEncryption (PakRepacker.Stats + extras).
 struct Stats {
     std::uint64_t files = 0;             // entries written to the output PAK
