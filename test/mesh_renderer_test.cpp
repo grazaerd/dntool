@@ -11,11 +11,11 @@
 //   - floor grid toggle and background colour
 //
 // Build (from J:\dntool, clang++ MinGW):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate -I lib/ImWindow test/mesh_renderer_test.cpp \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo -I lib/ImWindow test/mesh_renderer_test.cpp \
 //     src/viewers/mesh_renderer.cpp src/viewers/dds.cpp src/viewers/msh.cpp src/viewers/skn.cpp \
 //     src/viewers/ani.cpp src/viewers/skeleton.cpp src/viewers/material.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     src/pak/shader_pack.cpp build-release/lib/libdeflate/libdeflate.a -ld3d11 -ldxgi \
+//     src/pak/shader_pack.cpp build-release/lib/zlib-turbo/libzs.a -ld3d11 -ldxgi \
 //     -ld3dcompiler -luuid -o test/mesh_renderer_test.exe
 
 #include <d3d11.h>

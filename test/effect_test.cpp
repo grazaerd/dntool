@@ -1,10 +1,10 @@
 // Standalone tests for the C++20 .ptc / .eff effect parsers (src/viewers/effect.{hpp,cpp}).
 //
 // Build:
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\src" -I "J:\dntool\lib\libdeflate" ^
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\src" -I "J:\dntool\lib\zlib-turbo" -I "J:\dntool\build-release\lib\zlib-turbo" ^
 //       "J:\dntool\test\effect_test.cpp" "J:\dntool\src\viewers\effect.cpp" ^
 //       "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
 //       -o "J:\dntool\test\effect_test.exe"
 //
 // Usage: effect_test.exe [--no-pak] [--no-thor] [--pak-dir <dir>]

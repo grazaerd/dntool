@@ -26,12 +26,12 @@
 //     reproduces the no-FX image, re-init.
 //
 // Build (from J:\dntool, clang++ MinGW):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate -I lib/ImWindow test/fx_test.cpp \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo -I lib/ImWindow test/fx_test.cpp \
 //     src/viewers/effect_system.cpp src/viewers/effect.cpp src/viewers/act.cpp \
 //     src/viewers/act_library.cpp src/viewers/mesh_renderer.cpp src/viewers/dds.cpp \
 //     src/viewers/msh.cpp src/viewers/skn.cpp src/viewers/ani.cpp src/viewers/skeleton.cpp \
 //     src/viewers/material.cpp src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp \
-//     src/pak/zlib_codec.cpp src/pak/shader_pack.cpp build-release/lib/libdeflate/libdeflate.a \
+//     src/pak/zlib_codec.cpp src/pak/shader_pack.cpp build-release/lib/zlib-turbo/libzs.a \
 //     -ld3d11 -ldxgi -ld3dcompiler -luuid -o test/fx_test.exe
 //
 // Assets: client PAKs from L:\DragonNest (override with DN_PAK_DIR) like mesh_renderer_test.

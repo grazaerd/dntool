@@ -1,12 +1,12 @@
 // Standalone tests for src/viewers/stage_ini.{hpp,cpp}.
 //
 // Build (from PowerShell):
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\lib\libdeflate" -I "J:\dntool\src" ^
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\lib\zlib-turbo" -I "J:\dntool\build-release\lib\zlib-turbo" -I "J:\dntool\src" ^
 //       "J:\dntool\test\stage_ini_test.cpp" "J:\dntool\src\viewers\stage_ini.cpp" ^
 //       "J:\dntool\src\viewers\etworld.cpp" ^
 //       "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
 //       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\pak_io.cpp" ^
-//       "J:\dntool\build-release\lib\libdeflate\libdeflate.a" -o "J:\dntool\test\stage_ini_test.exe"
+//       "J:\dntool\build-release\lib\zlib-turbo\libzs.a" -o "J:\dntool\test\stage_ini_test.exe"
 //
 // Real-asset corpus requires L:\DragonNest\Resource00.pak .. Resource31.pak (skipped if absent).
 

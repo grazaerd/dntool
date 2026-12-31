@@ -122,13 +122,19 @@ else()
 endif()
 
 set(imwindow "${CMAKE_CURRENT_SOURCE_DIR}/lib/ImWindow")
-set(libdeflate "${CMAKE_CURRENT_SOURCE_DIR}/lib/libdeflate")
+set(zlib_turbo "${CMAKE_CURRENT_SOURCE_DIR}/lib/zlib-turbo")
 
 add_subdirectory(${imwindow})
-add_subdirectory(${libdeflate})
+# zlib-turbo 1.4: zlib API/ABI-compatible codec with levels 0-12; replace libdeflate in all PAK
+# compression/decompression paths. Keep plain-C default build (SIMD option requires unconditional
+# AVX2 + PCLMULQDQ without runtime dispatch).
+set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(${zlib_turbo})
 
 if(DNTOOLS_BUILD_PDB)
-    foreach(target ImWindow imgui libdeflate_static)
+    foreach(target ImWindow imgui zlibstatic)
         if(TARGET ${target})
             target_compile_options(${target} PRIVATE
                 "$<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-g;-gcodeview>")
@@ -146,7 +152,7 @@ endif()
 
 foreach(target dntools dntools_cli)
     target_include_directories(${target} PRIVATE ${imwindow})
-    target_include_directories(${target} PRIVATE ${libdeflate})
+    target_include_directories(${target} PRIVATE ${zlib_turbo})
     target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
     if(DNTOOLS_ENABLE_TRACY)
@@ -160,7 +166,7 @@ foreach(target dntools dntools_cli)
     target_link_libraries(${target} PRIVATE dcomp)
     target_link_libraries(${target} PRIVATE winmm)
     target_link_libraries(${target} PRIVATE d3dcompiler)
-    target_link_libraries(${target} PRIVATE libdeflate_static)
+    target_link_libraries(${target} PRIVATE zlibstatic)
     target_link_libraries(${target} PRIVATE ole32)
     target_link_options(${target} PRIVATE ${DNTOOLS_STATIC_LINK_FLAGS})
 endforeach()

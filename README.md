@@ -3,7 +3,7 @@ This is vibecoded for tooling.
 # DNTool
 
 DNTool is a native C++20 Windows application for working with Dragon Nest game data. It reads and writes
-Dragon Nest `.pak` archives (including EwAF256-encrypted entries and libdeflate compression), browses and
+Dragon Nest `.pak` archives (including EwAF256-encrypted entries and zlib-turbo compression), browses and
 exports DNT tables, displays DDS textures, and renders MSH/SKN models, ANI animations, ACT action scripts,
 PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
 
@@ -17,7 +17,7 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
   - Open one or more `.pak` files, or a folder of PAKs. Duplicate paths are merged into one effective view
     (last PAK wins, tombstones hidden). All 32 client PAKs (313,445 merged files) load in ~0.22 s.
   - Files panel with a full-path filter and a lazily expanded directory tree.
-  - Pack a folder into a PAK (libdeflate level 0-12, default 12; optional EwAF256 encryption with the default
+  - Pack a folder into a PAK (zlib-turbo level 0-12, default 12; optional EwAF256 encryption with the default
     key `0x9BA1A303`).
   - Repack existing PAKs, or strip EwAF256 encryption.
   - Command line commands: `help`, `ls`, `find`, `dump`, `pack`, `repack`, `strip-enc`, `shaders`.
@@ -87,7 +87,7 @@ PTC/EFF particle effects and ACT-triggered sound in a GPU-accelerated viewport.
 - [Ninja](https://ninja-build.org/) 1.13 or newer.
 - Dragon Nest `.pak` files (not included) to view game data. The archive tools work on any supported PAK.
 
-ImWindow, Dear ImGui and libdeflate are linked statically. Only Windows system DLLs (D3D11, DXGI,
+ImWindow, Dear ImGui and zlib-turbo are linked statically. Only Windows system DLLs (D3D11, DXGI,
 D3DCompiler, etc.) are needed at runtime, so the executables can be copied to another folder and run as-is.
 
 Tracy (`lib/tracy/`) is vendored for optional profiling, but `-DDNTOOLS_ENABLE_TRACY` is **OFF** by default
@@ -107,7 +107,7 @@ cmake --build build-release
 `build.bat` runs the same commands and then waits for a key press.
 
 Release builds compile and link with full LTO (`-flto=full`), statically link the C++ runtime, ImWindow, Dear
-ImGui and libdeflate (`-static -static-libgcc -static-libstdc++`), strip the binaries with `llvm-strip -s` in a
+ImGui and zlib-turbo (`-static -static-libgcc -static-libstdc++`), strip the binaries with `llvm-strip -s` in a
 post-build step and embed the Dragon Nest launcher icon (`resources/app.rc`, `resources/app.ico`). No extra
 configure flags are needed. CodeView debug info is enabled by default (`DNTOOLS_BUILD_PDB=ON`) and produces
 `dntools.pdb` / `dntools-cli.pdb` next to the executables for debuggers and Tracy sampling (disable with
@@ -193,7 +193,7 @@ for overrides) and skip fixture-dependent checks when those files are not presen
 
 | Test | Covers |
 | --- | --- |
-| `pak_core_test.cpp` | PAK parsing, AES-256, EwAF256, libdeflate codec, writer, pack, repack, strip-encryption |
+| `pak_core_test.cpp` | PAK parsing, AES-256, EwAF256, zlib-turbo codec, writer, pack, repack, strip-encryption |
 | `shader_pack_test.cpp` | SHD0/SHD1 shader pack parsing and extraction |
 | `dnt_core_test.cpp` | DNT/EXT tables, `uistring.xml`, Connect IDs, CSV/XLSX/XML export |
 | `dds_test.cpp` | DDS decoding |
@@ -217,12 +217,12 @@ for overrides) and skip fixture-dependent checks when those files are not presen
 | Path | Contents |
 | --- | --- |
 | `src/main.cpp` | Entry point, CLI/GUI dispatch and console handling |
-| `src/pak/` | PAK I/O, AES-256, EwAF256, libdeflate codec, writer, repacker, CLI tools, shader packs |
+| `src/pak/` | PAK I/O, AES-256, EwAF256, zlib-turbo codec, writer, repacker, CLI tools, shader packs |
 | `src/dnt/` | DNT/EXT parser, `uistring.xml`, Connect IDs, view model, exports |
 | `src/viewers/` | DDS, MSH, SKN, ANI, skeleton, materials, ACT, effects, DX11 mesh/FX renderer |
 | `src/audio/` | OGG, MP3 and WAV decoders, software mixer, ACT audio scheduler, vendored decoder headers |
 | `src/ui/` | ImWindow/ImGui application, workspace index, panels, grid, text and log views, persistence |
-| `lib/` | Vendored ImWindow, Dear ImGui and libdeflate sources |
+| `lib/` | Vendored ImWindow, Dear ImGui and zlib-turbo sources |
 | `resources/` | Application icon resource (`app.rc`, `app.ico`) |
 | `media/` | README demo GIFs |
 | `test/` | Standalone test sources and scripts |
@@ -241,4 +241,4 @@ for overrides) and skip fixture-dependent checks when those files are not presen
 ## Credits and license
 
 DNTool is distributed under the MIT License; see [LICENSE](LICENSE). It bundles or links third-party
-components under their own licenses: ImWindow, Dear ImGui, libdeflate, stb_vorbis and minimp3.
+components under their own licenses: ImWindow, Dear ImGui, zlib-turbo, stb_vorbis and minimp3.

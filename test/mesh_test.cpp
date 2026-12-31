@@ -2,11 +2,11 @@
 // (src/viewers/msh.*, skn.*, ani.*, skeleton.*, material.*).
 //
 // Build (from J:\dntool):
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
 //       "J:\dntool\test\mesh_test.cpp" "J:\dntool\src\viewers\msh.cpp" "J:\dntool\src\viewers\skn.cpp" ^
 //       "J:\dntool\src\viewers\ani.cpp" "J:\dntool\src\viewers\skeleton.cpp" "J:\dntool\src\viewers\material.cpp" ^
 //       "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
 //       -o "J:\dntool\test\mesh_test.exe"
 //
 // Fixtures are read from L:\DragonNest\Resource*.pak (override directory with DN_PAK_DIR):

@@ -1,11 +1,11 @@
 // Standalone tests for the C++20 PAK core (J:\dntool\src\pak).
 //
 // Build (from PowerShell):
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\lib\libdeflate" -I "J:\dntool\src" ^
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I "J:\dntool\lib\zlib-turbo" -I "J:\dntool\build-release\lib\zlib-turbo" -I "J:\dntool\build-release\lib\zlib-turbo" -I "J:\dntool\src" ^
 //       "J:\dntool\test\pak_core_test.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
 //       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\pak_writer.cpp" ^
 //       "J:\dntool\src\pak\pak_repacker.cpp" "J:\dntool\src\pak\pak_tool.cpp" ^
-//       "J:\dntool\build-release\lib\libdeflate\libdeflate.a" -o "J:\dntool\test\pak_core_test.exe"
+//       "J:\dntool\build-release\lib\zlib-turbo\libzs.a" -o "J:\dntool\test\pak_core_test.exe"
 //
 // Usage: pak_core_test.exe [--full-scan] [--full]
 //   --full-scan  additionally scans EwAF256 headers of all 32 client PAKs (313,646 effective entries)
@@ -48,7 +48,7 @@
 #  include <psapi.h>
 #endif
 
-#include "libdeflate.h"
+#include "zlib.h"
 
 #include "pak/aes256.hpp"
 #include "pak/ewaf256.hpp"
@@ -538,7 +538,7 @@ void testEwaf256() {
 // 3. zlib codec
 // ------------------------------------------------------------------------------------------------
 void testZlibCodec() {
-    section("zlib codec (libdeflate wrapper)");
+    section("zlib codec (zlib-turbo wrapper)");
     namespace zlib = pak::zlib;
 
     for (int level : {0, 1, 6, 9, 12}) {
@@ -1893,7 +1893,7 @@ void testPatchPak(bool fullLevel12) {
             CHECK_EQ(st.inputBytes, 64431021ull);
             CHECK_EQ(st.decompressedBytes, 424993825ull);
             CHECK_EQ(st.outputBytes, static_cast<std::uint64_t>(std::filesystem::file_size(fullStrip)));
-            CHECK_EQ(st.outputBytes, 52420940ull); // matches jlibdeflate baseline (~52.42 MB)
+            CHECK_EQ(st.outputBytes, 52310687ull); // zlib-turbo level-12 baseline (~52.31 MB; libdeflate was 52420940)
             fullStripSize = st.outputBytes;
             const pak::PakFile sp = pak::PakFile::open(fullStrip);
             CHECK_EQ(comparePakToPatch(sp, "", false, 0), 0u);
@@ -1934,7 +1934,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "PAK core tests (C++20, libdeflate " << LIBDEFLATE_VERSION_STRING << ")\n";
+    std::cout << "PAK core tests (C++20, zlib-turbo " << zlibVersion() << ")\n";
     std::error_code ec;
     std::filesystem::remove_all(kWork, ec);
     std::filesystem::create_directories(kWork, ec);

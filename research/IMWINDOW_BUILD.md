@@ -32,7 +32,7 @@ J:\dntool
 │  │                         visible splitters + 9 px hit area (ImwContainer.cpp Paint),
 │  │                         EasyWindowWin32 borderless-resize 480x320 minimum with anchored opposite edge + window icon from resource id 1,
 │  │                         no-flicker live resize (composition swap chain + DComp visual, WS_EX_NOREDIRECTIONBITMAP, WM_NCCALCSIZE present-before-resize, Intel VBlank sync; EasyWindow/ImwPlatformWindow*/ImwWindowManager*)
-│  └─ libdeflate/          vendored libdeflate (static + shared + gzip tool)
+│  └─ zlib-turbo/          vendored zlib-turbo (static + shared + gzip tool)
 ├─ test/                   pak_core_test, dnt_core_test, dds_test, mesh_test, act_test, effect_test,
 │                          mesh_renderer_test, fx_test, audio_test, shader_pack_test.cpp, persist_test.cpp, log_wrap_test.cpp,
 │                          ui_smoke.cpp + ui_smoke.bat, ui_syntax_check.bat
@@ -72,7 +72,7 @@ set(DNTOOLS_SOURCES
             src/ui/log_view.cpp
             src/ui/platform_win32.cpp
             src/ui/persist.cpp
-            # PAK / EwAF256 / libdeflate core
+            # PAK / EwAF256 / zlib-turbo core
             src/pak/aes256.cpp
             src/pak/ewaf256.cpp
             src/pak/zlib_codec.cpp
@@ -130,21 +130,21 @@ else()
 endif()
 
 set(imwindow "${CMAKE_CURRENT_SOURCE_DIR}/lib/ImWindow")
-set(libdeflate "${CMAKE_CURRENT_SOURCE_DIR}/lib/libdeflate")
+set(zlib-turbo "${CMAKE_CURRENT_SOURCE_DIR}/lib/zlib-turbo")
 
 add_subdirectory(${imwindow})
-add_subdirectory(${libdeflate})
+add_subdirectory(${zlib-turbo})
 
 foreach(target dntools dntools_cli)
     target_include_directories(${target} PRIVATE ${imwindow})
-    target_include_directories(${target} PRIVATE ${libdeflate})
+    target_include_directories(${target} PRIVATE ${zlib-turbo})
     target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
     target_link_libraries(${target} PRIVATE ImWindow)
     target_link_libraries(${target} PRIVATE d3d11)
     target_link_libraries(${target} PRIVATE dxgi)
     target_link_libraries(${target} PRIVATE d3dcompiler)
-    target_link_libraries(${target} PRIVATE libdeflate_static)
+    target_link_libraries(${target} PRIVATE zlibstatic)
     target_link_libraries(${target} PRIVATE ole32)
     target_link_options(${target} PRIVATE ${DNTOOLS_STATIC_LINK_FLAGS})
 endforeach()
@@ -158,7 +158,7 @@ Source includes are rooted at `src/` (`"pak/..."`, `"dnt/..."`, `"ui/..."`, `"vi
 |---|---|---|
 | `lib/ImWindow` | `ImWindow` (STATIC) | Window/docking manager: `ImWindow/*.cpp` (window manager, containers, menu, status bar, toolbar, platform window base), `ImWindowDX11/*.cpp` (DX11 manager, DX11 platform window, Win32 message helper), `ImWindowEasyWindow/*.cpp` + `Externals/EasyWindow/*.cpp` (Win32 window creation/loop), `JsonStthm` (layout persistence JSON). Links `imgui` privately; its own `CMakeLists.txt` sets C++17 (does not affect `dntools`' C++20). |
 | `lib/ImWindow/Externals/imgui` | `imgui` (STATIC) | Dear ImGui **1.91.9** (`imgui.cpp`, `imgui_draw.cpp`, `imgui_tables.cpp`, `imgui_widgets.cpp`, `imgui_demo.cpp`). Its CMake also defines a sample exe `imgui2` using the stock `imgui_impl_win32/dx11` backends — **not used by `dntools`**. |
-| `lib/libdeflate` | `libdeflate_static` (STATIC), `libdeflate_shared` (DLL), `libdeflate-gzip` | `dntools` links only `libdeflate_static`; the DLL and gzip exe are harmless side products (`-DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF` to skip). |
+| `lib/zlib-turbo` | `zlibstatic` (STATIC), `zlib (shared)` (DLL), `zlib_test` | `dntools` links only `zlibstatic`; the DLL and gzip exe are harmless side products (`-DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF` to skip). |
 
 ### Intentional `lib/ImWindow` patches (five)
 
@@ -307,7 +307,7 @@ add_library(dnt_core STATIC
     src/viewers/effect_system.cpp
     src/audio/audio_decode.cpp src/audio/audio_player.cpp src/audio/act_audio.cpp)
 target_include_directories(dnt_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(dnt_core PUBLIC libdeflate_static)
+target_link_libraries(dnt_core PUBLIC zlibstatic)
 
 add_executable(dntools src/main.cpp
     src/ui/app.cpp src/ui/app_state.cpp src/ui/theme.cpp src/ui/file_dialog.cpp   # list every UI .cpp explicitly
@@ -321,13 +321,13 @@ add_test(NAME pak_core_test COMMAND pak_core_test)
 ```
 Test sources must not include `src/main.cpp`; `ui_smoke` links ImGui sources directly (no ImWindow). `mesh_renderer_test` additionally links `d3d11 dxgi d3dcompiler uuid` and needs a DX11 device (hardware, WARP fallback). Fixture paths should be passed as arguments or resolved relative to `J:\dntool\test\...`.
 
-**d) Link libraries:** already linked: `ImWindow` (pulls in `imgui`, EasyWindow, JsonStthm), `d3d11`, `dxgi`, `dcomp`, `d3dcompiler`, `winmm` (timeGetDevCaps/timeBeginPeriod for precise sleep), `libdeflate_static`, `ole32` (COM for file dialogs). `DwmFlush` is loaded dynamically from `dwmapi.dll` (no import). Possibly needed later: `windowscodecs` (WIC), `gdi32`/`user32` (already via ImWindow/EasyWindow), `dxguid` only if referenced.
+**d) Link libraries:** already linked: `ImWindow` (pulls in `imgui`, EasyWindow, JsonStthm), `d3d11`, `dxgi`, `dcomp`, `d3dcompiler`, `winmm` (timeGetDevCaps/timeBeginPeriod for precise sleep), `zlibstatic`, `ole32` (COM for file dialogs). `DwmFlush` is loaded dynamically from `dwmapi.dll` (no import). Possibly needed later: `windowscodecs` (WIC), `gdi32`/`user32` (already via ImWindow/EasyWindow), `dxguid` only if referenced.
 
-**e) libdeflate:** link `libdeflate_static`, include `<libdeflate.h>`; use `src/pak/zlib_codec.*` (libdeflate compressor/decompressor handles are not thread-safe; `Compressor` is RAII). Static linking means no `libdeflate.dll` at runtime.
+**e) zlib-turbo:** link `zlibstatic`, include `<zlib.h>`; use `src/pak/zlib_codec.*` (zlib-turbo compressor/decompressor handles are not thread-safe; `Compressor` is RAII). Static linking means no `zlib.dll` at runtime.
 
 **f) ImGui include path:** `imgui`'s include dirs are private to `ImWindow`; `dntools` gets `Externals/imgui/imgui.h` through the `lib/ImWindow` include dir, or via `src/ui/ui_imgui.hpp` (tries `<imgui.h>` then the relative path).
 
-Do not modify `lib/libdeflate`; the five patched spots in `lib/ImWindow` (font hook in `ImwConfig.h`/`ImwWindowManager.cpp`, main-window close + close callback in `ImwWindowManager.h/.cpp`, visible splitters in `ImwContainer.cpp`, EasyWindowWin32 480×320 resize minimum + icon resource + `OnNcCalcSize`/`E_FLAG_NO_REDIRECTION_BITMAP` in `Externals/EasyWindow/EasyWindow.h/.cpp`, and the no-flicker composition swapchain/DirectComposition resize path in `ImwPlatformWindowEasyWindow`, `ImwPlatformWindow`, `ImwWindowManager`, `ImwPlatformWindowDX11`, `ImwWindowManagerDX11`) are intentional — keep them.
+Do not modify `lib/zlib-turbo`; the five patched spots in `lib/ImWindow` (font hook in `ImwConfig.h`/`ImwWindowManager.cpp`, main-window close + close callback in `ImwWindowManager.h/.cpp`, visible splitters in `ImwContainer.cpp`, EasyWindowWin32 480×320 resize minimum + icon resource + `OnNcCalcSize`/`E_FLAG_NO_REDIRECTION_BITMAP` in `Externals/EasyWindow/EasyWindow.h/.cpp`, and the no-flicker composition swapchain/DirectComposition resize path in `ImwPlatformWindowEasyWindow`, `ImwPlatformWindow`, `ImwWindowManager`, `ImwPlatformWindowDX11`, `ImwWindowManagerDX11`) are intentional — keep them.
 
 ## 4. Configure, build, run
 

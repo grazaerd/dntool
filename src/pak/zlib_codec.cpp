@@ -1,10 +1,11 @@
 #include "zlib_codec.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 
-#include "libdeflate.h"
 #include "pak_error.hpp"
+#include "zlib.h"
 
 namespace pak::zlib {
 
@@ -12,30 +13,53 @@ int clampLevel(int level) {
     return std::clamp(level, MIN_LEVEL, MAX_LEVEL);
 }
 
+namespace {
+
+void checkZlib(int ret, const char* what) {
+    if (ret == Z_OK || ret == Z_STREAM_END || ret == Z_BUF_ERROR) return;
+    throw PakError(std::string("zlib-turbo: ") + what + " failed (" + std::to_string(ret) + ")");
+}
+
+} // namespace
+
 Compressor::Compressor(int level) {
     mLevel = clampLevel(level);
-    mCompressor = libdeflate_alloc_compressor(mLevel);
-    if (mCompressor == nullptr) {
-        throw PakError("libdeflate: failed to allocate compressor");
+    z_stream* zs = new z_stream{};
+    mCompressor = zs;
+    // MAX_WBITS (15) emits the zlib wrapper (RFC 1950) required by Dragon Nest PAK subfiles.
+    const int ret = deflateInit2(zs, mLevel, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+    if (ret != Z_OK) {
+        delete zs;
+        mCompressor = nullptr;
+        throw PakError("zlib-turbo: deflateInit2 failed (" + std::to_string(ret) + ")");
     }
 }
 
 Compressor::~Compressor() {
     if (mCompressor != nullptr) {
-        libdeflate_free_compressor(mCompressor);
+        z_stream* zs = static_cast<z_stream*>(mCompressor);
+        deflateEnd(zs);
+        delete zs;
     }
 }
 
 void Compressor::compress(const std::uint8_t* data, std::size_t len, std::vector<std::uint8_t>& out) {
-    static const std::uint8_t kDummy = 0; // libdeflate must not receive a null input pointer
-    const void* in = (len != 0 && data != nullptr) ? static_cast<const void*>(data) : static_cast<const void*>(&kDummy);
-    const std::size_t bound = libdeflate_zlib_compress_bound(mCompressor, len);
+    z_stream& zs = *static_cast<z_stream*>(mCompressor);
+    const std::uint8_t dummy = 0;
+    const Bytef* in = (len != 0 && data != nullptr) ? reinterpret_cast<const Bytef*>(data) : &dummy;
+    const uLong bound = deflateBound(&zs, static_cast<uLong>(len));
     const std::size_t oldSize = out.size();
-    out.resize(oldSize + bound);
-    std::size_t written = libdeflate_zlib_compress(mCompressor, in, len, out.data() + oldSize, bound);
-    if (written == 0) {
+    out.resize(oldSize + static_cast<std::size_t>(bound));
+    zs.next_in = const_cast<Bytef*>(in);
+    zs.avail_in = static_cast<uInt>(len);
+    zs.next_out = reinterpret_cast<Bytef*>(out.data() + oldSize);
+    zs.avail_out = static_cast<uInt>(bound);
+    const int ret = deflate(&zs, Z_FINISH);
+    const std::size_t written = static_cast<std::size_t>(zs.total_out);
+    deflateReset(&zs);
+    if (ret != Z_STREAM_END) {
         out.resize(oldSize);
-        throw PakError("libdeflate: zlib compression failed");
+        throw PakError("zlib-turbo: deflate failed (" + std::to_string(ret) + ")");
     }
     out.resize(oldSize + written);
 }
@@ -70,43 +94,38 @@ void decompress(const std::uint8_t* data, std::size_t len, std::uint8_t* out, st
         throw PakError("inflate failed: null output buffer");
     }
 
-    // libdeflate decompressors are cheap to keep around but not thread-safe, so one per thread.
+    // One reusable inflater per thread (z_stream is not thread-safe). Z_FINISH stops at the end
+    // of the zlib stream and tolerates trailing bytes, as required by 32-byte EwAF256 blocks.
     struct Holder {
-        libdeflate_decompressor* decompressor = nullptr;
+        z_stream zs{};
+        bool ready = false;
         ~Holder() {
-            if (decompressor != nullptr) {
-                libdeflate_free_decompressor(decompressor);
-            }
+            if (ready) inflateEnd(&zs);
         }
     };
     thread_local Holder holder;
-    if (holder.decompressor == nullptr) {
-        holder.decompressor = libdeflate_alloc_decompressor();
-        if (holder.decompressor == nullptr) {
-            throw PakError("libdeflate: failed to allocate decompressor");
+    if (!holder.ready) {
+        const int ret = inflateInit2(&holder.zs, MAX_WBITS);
+        if (ret != Z_OK) {
+            throw PakError("zlib-turbo: inflateInit2 failed (" + std::to_string(ret) + ")");
         }
+        holder.ready = true;
     }
-
-    std::size_t actual = 0;
-    const libdeflate_result result =
-        libdeflate_zlib_decompress(holder.decompressor, data, len, out, outSize, &actual);
-    if (result == LIBDEFLATE_SUCCESS) {
-        if (actual != outSize) {
-            throw PakError("inflate failed: decompressed " + std::to_string(actual) + " bytes, expected " +
-                           std::to_string(outSize));
+    z_stream& zs = holder.zs;
+    zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
+    zs.avail_in = static_cast<uInt>(len);
+    zs.next_out = reinterpret_cast<Bytef*>(out);
+    zs.avail_out = static_cast<uInt>(outSize);
+    const int ret = inflate(&zs, Z_FINISH);
+    const std::size_t actual = static_cast<std::size_t>(zs.total_out);
+    inflateReset(&zs);
+    if (ret != Z_STREAM_END || actual != outSize) {
+        if (ret == Z_DATA_ERROR || ret == Z_MEM_ERROR || ret == Z_NEED_DICT || ret == Z_STREAM_ERROR) {
+            checkZlib(ret, "inflate");
         }
-        return;
+        throw PakError("inflate failed: decompressed " + std::to_string(actual) + " bytes, expected " +
+                       std::to_string(outSize) + " (ret " + std::to_string(ret) + ")");
     }
-    if (result == LIBDEFLATE_BAD_DATA) {
-        throw PakError("inflate failed: invalid or corrupt zlib data");
-    }
-    if (result == LIBDEFLATE_INSUFFICIENT_SPACE) {
-        throw PakError("inflate failed: decompressed data exceeds declared size " + std::to_string(outSize));
-    }
-    if (result == LIBDEFLATE_SHORT_OUTPUT) {
-        throw PakError("inflate failed: decompressed data is shorter than expected size " + std::to_string(outSize));
-    }
-    throw PakError("inflate failed: libdeflate error " + std::to_string(static_cast<int>(result)));
 }
 
 std::vector<std::uint8_t> decompress(const std::uint8_t* data, std::size_t len, std::size_t outSize) {

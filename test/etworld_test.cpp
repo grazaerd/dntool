@@ -2,13 +2,13 @@
 // (src/viewers/etworld_scene.{hpp,cpp}).
 //
 // Build (from J:\dntool):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/etworld_test.cpp \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo test/etworld_test.cpp \
 //     src/viewers/etworld.cpp src/viewers/etworld_scene.cpp src/viewers/prop_table.cpp \
 //     src/dnt/dnt_table.cpp src/viewers/act.cpp src/viewers/act_library.cpp \
 //     src/viewers/ani.cpp src/viewers/msh.cpp src/viewers/skn.cpp \
 //     src/viewers/material.cpp src/viewers/skeleton.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     build-release/lib/libdeflate/libdeflate.a -o test/etworld_test.exe
+//     build-release/lib/zlib-turbo/libzs.a -o test/etworld_test.exe
 //
 // Usage: etworld_test.exe [--no-pak] [--pak-dir <dir>]
 //   Scans all client mapdata grids (L:\DragonNest\Resource*.pak, override with DN_PAK_DIR

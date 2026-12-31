@@ -7,7 +7,7 @@
 # on demand (and `ctest -R <name>` builds only that test's target).
 #
 # Test sources intentionally compile with plain -O2 (no LTO, no CodeView/PDB,
-# no -static). Link flags still allow -flto=full because libdeflate_static and
+# no -static). Link flags still allow -flto=full because zlibstatic and
 # imgui are built as LLVM bitcode objects in Release builds.
 
 # Assumes include(CTest) was called by the root CMakeLists.txt.
@@ -15,7 +15,7 @@
 set(DNT_TESTS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/test")
 set(DNT_TESTS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
-# Shared source groups (link libdeflate_static rather than recompiling its sources).
+# Shared source groups (link zlibstatic rather than recompiling its sources).
 set(DNT_TEST_PAK_SOURCES
     ${DNT_TESTS_SRC}/pak/pak_io.cpp
     ${DNT_TESTS_SRC}/pak/aes256.cpp
@@ -47,7 +47,7 @@ function(dnt_add_test_target target)
     add_executable(${target} EXCLUDE_FROM_ALL ${DNT_SOURCES})
     target_include_directories(${target} PRIVATE
         ${DNT_TESTS_SRC}
-        ${CMAKE_CURRENT_SOURCE_DIR}/lib/libdeflate
+        ${CMAKE_CURRENT_SOURCE_DIR}/lib/zlib-turbo
         ${CMAKE_CURRENT_SOURCE_DIR}/lib/ImWindow
         ${DNT_INCLUDES}
     )
@@ -105,7 +105,7 @@ dnt_add_test(dds_test
 
 dnt_add_test(image_formats_test
     SOURCES ${DNT_TESTS_ROOT}/image_formats_test.cpp ${DNT_TESTS_SRC}/viewers/image_formats.cpp
-    LIBS libdeflate_static
+    LIBS zlibstatic
     LABELS "core;fast"
     TIMEOUT 120
 )
@@ -192,11 +192,11 @@ endif()
 # works manually); CTest entries are registered only when their data exists.
 dnt_add_test_target(pak_core_test
     SOURCES ${DNT_TESTS_ROOT}/pak_core_test.cpp ${DNT_TEST_PAK_ALL_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(mesh_test
     SOURCES ${DNT_TESTS_ROOT}/mesh_test.cpp ${DNT_TEST_MESH_SOURCES} ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(act_test
     SOURCES
@@ -204,11 +204,11 @@ dnt_add_test_target(act_test
         ${DNT_TESTS_SRC}/viewers/act.cpp
         ${DNT_TESTS_SRC}/viewers/act_library.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(effect_test
     SOURCES ${DNT_TESTS_ROOT}/effect_test.cpp ${DNT_TESTS_SRC}/viewers/effect.cpp ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(mesh_renderer_test
     SOURCES
@@ -222,7 +222,7 @@ dnt_add_test_target(mesh_renderer_test
         ${DNT_TEST_MESH_SOURCES}
         ${DNT_TEST_PAK_SOURCES}
         ${DNT_TESTS_SRC}/pak/shader_pack.cpp
-    LIBS libdeflate_static d3d11 dxgi d3dcompiler uuid
+    LIBS zlibstatic d3d11 dxgi d3dcompiler uuid
 )
 dnt_add_test_target(fx_test
     SOURCES
@@ -236,7 +236,7 @@ dnt_add_test_target(fx_test
         ${DNT_TEST_MESH_SOURCES}
         ${DNT_TEST_PAK_SOURCES}
         ${DNT_TESTS_SRC}/pak/shader_pack.cpp
-    LIBS libdeflate_static d3d11 dxgi d3dcompiler uuid
+    LIBS zlibstatic d3d11 dxgi d3dcompiler uuid
 )
 dnt_add_test_target(audio_test
     SOURCES
@@ -248,14 +248,14 @@ dnt_add_test_target(audio_test
         ${DNT_TESTS_SRC}/viewers/act_library.cpp
         ${DNT_TEST_PAK_SOURCES}
         ${DNT_TESTS_SRC}/ui/precise_sleep.cpp
-    LIBS libdeflate_static winmm
+    LIBS zlibstatic winmm
 )
 dnt_add_test_target(shader_pack_test
     SOURCES
         ${DNT_TESTS_ROOT}/shader_pack_test.cpp
         ${DNT_TESTS_SRC}/pak/shader_pack.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(ui_layout_test
     SOURCES
@@ -263,7 +263,7 @@ dnt_add_test_target(ui_layout_test
         ${DNT_TESTS_SRC}/viewers/ui_layout.cpp
         ${DNT_TESTS_SRC}/dnt/uistring.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(etworld_test
     SOURCES
@@ -280,7 +280,7 @@ dnt_add_test_target(etworld_test
         ${DNT_TESTS_SRC}/viewers/material.cpp
         ${DNT_TESTS_SRC}/viewers/skeleton.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(prop_table_test
     SOURCES
@@ -288,7 +288,7 @@ dnt_add_test_target(prop_table_test
         ${DNT_TESTS_SRC}/viewers/prop_table.cpp
         ${DNT_TESTS_SRC}/dnt/dnt_table.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(stage_ini_test
     SOURCES
@@ -296,7 +296,7 @@ dnt_add_test_target(stage_ini_test
         ${DNT_TESTS_SRC}/viewers/stage_ini.cpp
         ${DNT_TESTS_SRC}/viewers/etworld.cpp
         ${DNT_TEST_PAK_SOURCES}
-    LIBS libdeflate_static
+    LIBS zlibstatic
 )
 dnt_add_test_target(dnt_core_test
     SOURCES

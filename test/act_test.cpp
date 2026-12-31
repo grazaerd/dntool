@@ -2,11 +2,11 @@
 //   src/viewers/act.{hpp,cpp}          binary v1..v6 / compound playlist parser + ActViewer text helpers
 //   src/viewers/act_library.{hpp,cpp}  compound playlist resolution, action matching, asset references
 //
-// Build (also needs the PAK reader sources + vendored libdeflate for the PAK tests):
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+// Build (also needs the PAK reader sources + vendored zlib-turbo for the PAK tests):
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
 //       "J:\dntool\test\act_test.cpp" "J:\dntool\src\viewers\act.cpp" "J:\dntool\src\viewers\act_library.cpp" ^
 //       "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
 //       -o "J:\dntool\test\act_test.exe"
 //
 // Sections:

@@ -2,10 +2,10 @@
 // ShaderPackReader (SHD0 DnShaders.dat / SHD1 DnShaders2.dat).
 //
 // Build (from PowerShell):
-//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+//   & "J:\clang\bin\clang++.exe" -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
 //       "J:\dntool\test\shader_pack_test.cpp" "J:\dntool\src\pak\shader_pack.cpp" ^
 //       "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+//       "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
 //       -o "J:\dntool\test\shader_pack_test.exe"
 //
 // Real-sample tests (skipped with a message when a sample is absent):

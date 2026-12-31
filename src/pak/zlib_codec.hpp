@@ -5,18 +5,16 @@
 #include <cstdint>
 #include <vector>
 
-struct libdeflate_compressor; // libdeflate.h
-
 namespace pak::zlib {
 
-// libdeflate levels: 0 (stored) .. 12 (slowest / best ratio). ZlibCodec defaults to 12.
+// zlib-turbo levels: 0 (stored) .. 12 (slowest / best ratio). ZlibCodec defaults to 12.
 inline constexpr int MIN_LEVEL = 0;
 inline constexpr int MAX_LEVEL = 12;
 inline constexpr int DEFAULT_LEVEL = 12;
 
 int clampLevel(int level);
 
-// Reusable zlib (RFC 1950) compressor backed by libdeflate. Instances are NOT thread-safe.
+// Reusable zlib (RFC 1950) compressor backed by zlib-turbo. Instances are NOT thread-safe.
 class Compressor {
 public:
     explicit Compressor(int level = DEFAULT_LEVEL);
@@ -30,7 +28,7 @@ public:
     int level() const;
 
 private:
-    libdeflate_compressor* mCompressor = nullptr;
+    void* mCompressor = nullptr; // opaque z_stream* (zlib-turbo)
     int mLevel = MIN_LEVEL;
 };
 

@@ -1,4 +1,4 @@
-﻿// Tests for the C++20 audio subsystem (src/audio/audio_decode.*, audio_player.*, act_audio.*).
+// Tests for the C++20 audio subsystem (src/audio/audio_decode.*, audio_player.*, act_audio.*).
 //
 // Coverage:
 //   1. Magic-first container detection (OggS / RIFF / MP3 sync / ID3) + extension fallback
@@ -19,11 +19,11 @@
 //   8. Auto output-mode smoke test (mixer thread + waveOut / headless null fallback)
 //
 // Build (from J:\dntool, clang++ MinGW):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/audio_test.cpp \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo test/audio_test.cpp \
 //     src/audio/audio_decode.cpp src/audio/audio_player.cpp src/audio/act_audio.cpp \
 //     src/viewers/act.cpp src/viewers/act_library.cpp \
 //     src/pak/pak_io.cpp src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     src/ui/precise_sleep.cpp build-release/lib/libdeflate/libdeflate.a -lwinmm -o test/audio_test.exe
+//     src/ui/precise_sleep.cpp build-release/lib/zlib-turbo/libzs.a -lwinmm -o test/audio_test.exe
 // (winmm is linked only for timeGetDevCaps/timeBeginPeriod in precise_sleep.cpp; waveOut itself
 //  is still loaded dynamically by audio_player.cpp.)
 //

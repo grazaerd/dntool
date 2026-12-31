@@ -1,0 +1,134 @@
+name: zlib-turbo
+# zlib-turbo against unmodified zlib 1.4: identical compressed output at levels 0 to 9, threads that change no
+# byte, prepared dictionaries, levels 10 to 12 that stock zlib decompresses, damaged streams, under the sanitizers
+# and with MSVC. zlib's own workflows build and test everything else.
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  same-as-zlib:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC
+            os: ubuntu-latest
+            cc: gcc
+          - name: Ubuntu Clang
+            os: ubuntu-latest
+            cc: clang
+          - name: macOS Clang
+            os: macos-latest
+            cc: clang
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: zlib 1.4 to compare with
+        run: git clone --quiet --depth 1 --branch v1.4 https://github.com/madler/zlib.git ../zlib-1.4
+      - name: Test inputs
+        run: |
+          python3 turbo/tests/make_inputs.py ci/synthetic README.md
+          python3 turbo/tests/make_ci_corpus.py ci/large
+      - name: Identical compressed output, levels 0 to 9
+        run: sh turbo/tests/run_compress.sh ../zlib-1.4 . ci/synthetic ci/large
+      - name: Threads give the same bytes as one thread
+        run: sh turbo/tests/run_threads.sh . 4 ci/large/text ci/large/records ci/synthetic/mixed
+      - name: Prepared dictionaries give what deflateSetDictionary() gives
+        run: sh turbo/tests/run_dict.sh ../zlib-1.4 . ci/large/text
+      - name: Levels 10 to 12 decompress, also with stock zlib
+        run: sh turbo/tests/run_opt.sh ../zlib-1.4 . ci/synthetic/mixed ci/synthetic/period7 ci/synthetic/random
+      - name: inflate() writes nothing past the output space, at every split
+        run: sh turbo/tests/run_bound.sh .
+
+  sanitizers:
+    name: Ubuntu Clang sanitizers
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v6
+      - name: zlib 1.4 to compare with
+        run: git clone --quiet --depth 1 --branch v1.4 https://github.com/madler/zlib.git ../zlib-1.4
+      - name: Test inputs
+        run: |
+          python3 turbo/tests/make_inputs.py ci/synthetic README.md
+          python3 turbo/tests/make_ci_corpus.py ci/large
+      - name: Threads under ThreadSanitizer
+        run: SAN=thread sh turbo/tests/run_threads.sh . 4 ci/large/text ci/synthetic/mixed
+      - name: Threads under AddressSanitizer and UndefinedBehaviorSanitizer
+        run: SAN=address,undefined sh turbo/tests/run_threads.sh . 3 ci/large/records ci/synthetic/mixed
+      - name: Damaged streams, the same results as zlib (AddressSanitizer, UndefinedBehaviorSanitizer)
+        run: sh turbo/tests/run_stress.sh ../zlib-1.4 . ci/synthetic
+      - name: The same with zlib's decoder, as on 32-bit ARM (Z_INFLATE_FAST64=0)
+        run: DEFS=-DZ_INFLATE_FAST64=0 WORK=./stress-work-0 sh turbo/tests/run_stress.sh ../zlib-1.4 . ci/synthetic
+      - name: Levels 10 to 12 under AddressSanitizer and UndefinedBehaviorSanitizer
+        run: SAN=address,undefined sh turbo/tests/run_opt.sh ../zlib-1.4 . ci/synthetic/mixed
+      - name: Output space boundaries under AddressSanitizer and UndefinedBehaviorSanitizer
+        run: SAN=address,undefined sh turbo/tests/run_bound.sh . 2
+
+  simd:
+    name: Ubuntu GCC, SIMD checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CC: gcc
+    steps:
+      - uses: actions/checkout@v6
+      - name: zlib 1.4 to compare with
+        run: git clone --quiet --depth 1 --branch v1.4 https://github.com/madler/zlib.git ../zlib-1.4
+      - name: Test inputs
+        run: |
+          python3 turbo/tests/make_inputs.py ci/synthetic README.md
+          python3 turbo/tests/make_ci_corpus.py ci/large
+      - name: CRC-32 and Adler-32 with PCLMULQDQ and AVX2 give the scalar code's results
+        run: |
+          gcc -O2 -DZ_TURBO_SIMD -march=x86-64-v3 -mpclmul -I. adler32.c crc32.c zutil.c turbo/tests/zsum.c -o zsum
+          objdump -d zsum | grep -q pclmul
+          ./zsum check
+          ./zsum speed
+      - name: Identical compressed output with SIMD, levels 0 to 9
+        run: CFLAGS="-O2 -DZ_TURBO_SIMD -march=x86-64-v3 -mpclmul" sh turbo/tests/run_compress.sh ../zlib-1.4 . ci/synthetic ci/large
+      - name: configure --simd, make test
+        run: |
+          mkdir build-simd && cd build-simd
+          ../configure --simd
+          make -j4 test
+          objdump -d libz.so | grep -q pclmul
+      - name: CMake ZLIB_TURBO_SIMD, ctest
+        run: |
+          cmake -S . -B build-cmake -DCMAKE_BUILD_TYPE=Release -DZLIB_TURBO_SIMD=ON
+          cmake --build build-cmake -j4
+          cd build-cmake && ctest --output-on-failure -E 'find_package|add_subdirectory|coverage'
+
+  msvc:
+    name: Windows MSVC, threads
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test inputs
+        run: |
+          python turbo/tests/make_inputs.py ci/synthetic README.md
+          python turbo/tests/make_ci_corpus.py ci/large
+      - name: Build with Windows threads, /W4 /WX, and check threads give the same bytes
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          mkdir obj
+          cl /nologo /c /O2 /W4 /WX /DZ_TURBO_THREADS /D_CRT_SECURE_NO_WARNINGS /Foobj\ adler32.c compress.c crc32.c deflate.c infback.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c || exit /b 1
+          cl /nologo /O2 /D_CRT_SECURE_NO_WARNINGS /I. turbo\tests\zmt.c obj\*.obj /Fezmt.exe || exit /b 1
+          .\zmt.exe check 4 ci\large\text ci\large\records ci\synthetic\mixed
+      - name: SIMD checksums with /arch:AVX2, /W4 /WX, against the scalar code
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          mkdir objs
+          cl /nologo /c /O2 /W4 /WX /arch:AVX2 /DZ_TURBO_SIMD /D_CRT_SECURE_NO_WARNINGS /Foobjs\ adler32.c crc32.c zutil.c || exit /b 1
+          cl /nologo /O2 /D_CRT_SECURE_NO_WARNINGS /I. turbo\tests\zsum.c objs\*.obj /Fezsum.exe || exit /b 1
+          .\zsum.exe check

@@ -1,10 +1,10 @@
 // Tests for the Eternity Engine UI File 0.3 parser (src/viewers/ui_layout.{hpp,cpp}).
 //
 // Build (from J:\dntool):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/ui_layout_test.cpp \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo test/ui_layout_test.cpp \
 //     src/viewers/ui_layout.cpp src/dnt/uistring.cpp src/pak/pak_io.cpp \
 //     src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp \
-//     build-release/lib/libdeflate/libdeflate.a -o test/ui_layout_test.exe
+//     build-release/lib/zlib-turbo/libzs.a -o test/ui_layout_test.exe
 //
 // Usage: ui_layout_test.exe [--no-pak]
 //   Scans every effective *.ui in the client PAKs (L:\DragonNest\Resource*.pak, override with

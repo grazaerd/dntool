@@ -1,6 +1,6 @@
 #include "viewers/image_formats.hpp"
 
-#include "libdeflate.h"
+#include "zlib.h"
 
 #include <algorithm>
 #include <array>
@@ -615,17 +615,23 @@ ImageDecodeResult decode_png(std::span<const std::uint8_t> d) {
     if (raw_size > kMaxRawBytes) return fail(fmt, "PNG: uncompressed data exceeds limit");
 
     std::vector<std::uint8_t> raw(static_cast<std::size_t>(raw_size));
-    libdeflate_decompressor* dec = libdeflate_alloc_decompressor();
-    if (!dec) return fail(fmt, "PNG: out of memory creating DEFLATE decompressor");
-    // PNG IDAT is a zlib stream (RFC 1950). Try zlib first (all real PNGs), then raw DEFLATE
-    // as a tolerant fallback.
-    enum libdeflate_result res = libdeflate_zlib_decompress(dec, info.idat.data(), info.idat.size(),
-                                                           raw.data(), raw.size(), nullptr);
-    if (res != LIBDEFLATE_SUCCESS) {
-        res = libdeflate_deflate_decompress(dec, info.idat.data(), info.idat.size(), raw.data(), raw.size(), nullptr);
+    // PNG IDAT is a zlib stream (RFC 1950); try zlib inflate first (all real PNGs), then raw
+    // DEFLATE (-MAX_WBITS) as a tolerant fallback.
+    auto try_inflate = [&](int windowBits) -> bool {
+        z_stream zs{};
+        if (inflateInit2(&zs, windowBits) != Z_OK) return false;
+        zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(info.idat.data()));
+        zs.avail_in = static_cast<uInt>(info.idat.size());
+        zs.next_out = reinterpret_cast<Bytef*>(raw.data());
+        zs.avail_out = static_cast<uInt>(raw.size());
+        const int ret = inflate(&zs, Z_FINISH);
+        const bool ok = (ret == Z_STREAM_END && zs.total_out == raw.size());
+        inflateEnd(&zs);
+        return ok;
+    };
+    if (!try_inflate(MAX_WBITS) && !try_inflate(-MAX_WBITS)) {
+        return fail(fmt, "PNG: IDAT decompression failed");
     }
-    libdeflate_free_decompressor(dec);
-    if (res != LIBDEFLATE_SUCCESS) return fail(fmt, "PNG: IDAT decompression failed");
 
     // Undo per-scanline filters in place.
     for (std::uint32_t y = 0; y < info.height; ++y) {

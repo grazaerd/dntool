@@ -1,13 +1,13 @@
 // Standalone tests for src/viewers/image_formats.cpp.
 //
 // Build (from J:\dntool):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate \
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo -I build-release/lib/zlib-turbo \
 //     test/image_formats_test.cpp src/viewers/image_formats.cpp \
-//     build-release/lib/libdeflate/libdeflate.a -o J:\Temp\opencode\image_formats_test.exe
+//     build-release/lib/zlib-turbo/libzs.a -o J:\Temp\opencode\image_formats_test.exe
 //   J:\Temp\opencode\image_formats_test.exe
 
 #include "viewers/image_formats.hpp"
-#include "libdeflate.h"
+#include "zlib.h"
 
 #include <algorithm>
 #include <array>
@@ -375,14 +375,10 @@ static std::vector<std::uint8_t> build_png(std::uint32_t w, std::uint32_t h, std
         }
     }
 
-    libdeflate_compressor* comp = libdeflate_alloc_compressor(6);
-    const std::size_t bound = libdeflate_zlib_compress_bound(comp, filtered.size());
+    uLongf bound = compressBound(static_cast<uLong>(filtered.size()));
     std::vector<std::uint8_t> deflate(bound);
-    const std::size_t deflate_size = libdeflate_zlib_compress(comp, filtered.data(), filtered.size(),
-                                                              deflate.data(), deflate.size());
-    libdeflate_free_compressor(comp);
-    if (deflate_size == 0) return {};
-    deflate.resize(deflate_size);
+    if (compress2(deflate.data(), &bound, filtered.data(), static_cast<uLong>(filtered.size()), 6) != Z_OK) return {};
+    deflate.resize(bound);
     const std::size_t parts = std::max<std::size_t>(1, std::min(idat_parts, deflate.size()));
     for (std::size_t p = 0; p < parts; ++p) {
         const std::size_t begin = p * deflate.size() / parts;

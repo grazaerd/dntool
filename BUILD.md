@@ -11,7 +11,7 @@ Everything here is for the native C++20 project at `J:\dntool`.
   If not, add `J:\clang\bin;J:\cmake\bin;J:\sfk` to `PATH` or use the full paths shown below.
 - No package manager or external SDK. Third-party code is vendored under `lib/`:
   - `lib/ImWindow/` — ImWindow (docking + custom-frame window manager), `ImWindowDX11` backend, `ImWindowEasyWindow`/`EasyWindow`, `Externals/imgui` (**Dear ImGui 1.91.9**), `JsonStthm`. Contains five intentional local ImWindow patches: (1) the Route A font hook (`ImwConfig.h` defines `IMW_CUSTOM_FONTS(io)` → `dntui::install_fonts_before_init(io)`; `ImwWindowManager.cpp::Init()` calls it); (2) main-window close — `OnClosePlatformWindow` lets the main window close even with non-closable panels and invokes `SetMainWindowCloseCallback` before queuing DESTROY (title-bar X / `CloseMainWindow()` exits with code 0); (3) `ImwContainer::Paint` panel splitters — 9 px hit area, 1.5 px `#666666` line (2 px `#5b9bd5` hover / `#9fd0ff` drag) + centered 44 px grip pill (`#9a9a9a`, blue on hover/drag), `ResizeNS`/`ResizeEW` cursors (`m_bVisibleDragger` stays false); (4) `Externals/EasyWindow/EasyWindowWin32.cpp` — manual borderless resizing clamps to the minimum window size (480x320) while keeping the opposite edge anchored, and the window class loads the embedded icon (resource id 1) with the stock `IDI_APPLICATION` fallback; (5) **no-flicker live window resize** — composition swap chain (`CreateSwapChainForComposition`, 2-buffer flip-sequential BGRA, `DXGI_SCALING_STRETCH`) hosted by a DirectComposition visual in a `WS_EX_NOREDIRECTIONBITMAP` window (`E_FLAG_NO_REDIRECTION_BITMAP`); grow-only oversized buffer + visual clip; grow frames paint/present synchronously in `WM_NCCALCSIZE` before the window adopts the new size, shrink/mixed frames are deferred to `WM_SIZE` after the window shrinks so no transparent strip can open; each resize frame uses single `Present(0,0)` + `SetClip` + `Commit` + `WaitForCommitCompletion` + `DCompositionWaitForCompositorClock` (dynamic `DwmFlush` fallback on pre-Win11), with an Intel iGPU VBlank workaround and legacy BitBlt fallback for the drag-preview window (see `research/IMWINDOW_BUILD.md` patch 5).
-  - `lib/libdeflate/` — libdeflate (C library; `libdeflate_static` target).
+  - `lib/zlib-turbo/` — zlib-turbo 1.4 (zlib-compatible C library, levels 0-12; `zlibstatic` target).
   - `lib/tracy/` — vendored [Tracy](https://github.com/wolfpld/tracy) v0.15.1 (client/server + capture/csvexport sources). Optional and **not built by default**; see "Optional Tracy profiler" below.
   - `src/audio/vendor/` — vendored `stb_vorbis.c` (v1.25, OGG Vorbis) and `minimp3.h` (CC0, MP3), `#include`d by `src/audio/audio_decode.cpp` (not separate CMake sources). No Media Foundation / external codec DLLs.
 - Windows SDK headers/libs come from the clang MinGW sysroot (`d3d11`, `dxgi`, `dcomp`, `d3dcompiler`, `winmm`, `ole32` are linked).
@@ -30,9 +30,9 @@ J:\cmake\bin\cmake.exe --build build-release
 ```
 
 - Shorter form once the cache exists: `cmake --build build-release` (or `ninja -C build-release`).
-- **Static + LTO + strip are automatic** (`CMakeLists.txt`): Release compiles/links every target with `-flto=full`; `dntools`/`dntools_cli` link with `-static -static-libgcc -static-libstdc++` (libc++/libc++abi/libunwind/compiler-rt and ImGui/ImWindow/libdeflate are all inside the exe; only Windows system DLLs remain imports) and run `llvm-strip -s` as a POST_BUILD step (`CMAKE_STRIP` = `J:/clang/bin/llvm-strip.exe`). No extra configure flags are needed.
-- **PDB symbols are automatic** (`DNTOOLS_BUILD_PDB=ON` by default): app sources **and** the linked static libraries (`ImWindow`, `imgui`, `libdeflate_static`) compile with `-g -gcodeview` and ld.lld links with `-Wl,--pdb=<build>/dntools.pdb` / `dntools-cli.pdb`, producing `dntools.pdb` and `dntools-cli.pdb` next to the executables (~21.8 MB, CodeView modules/publics/procedures + source files for app, ImWindow, ImGui and libdeflate). The PE debug directory/RSDS record survives `llvm-strip -s` and points at the PDB, so DbgHelp/Tracy sampling/WinDbg can resolve function names; use `-DDNTOOLS_BUILD_PDB=OFF` for a symbol-less release build. **Do not pass plain `-g` in `CMAKE_CXX_FLAGS`/`CMAKE_C_FLAGS` on MinGW**: plain `-g` emits DWARF, and mixing DWARF objects with CodeView/PDB in an LTO link crashes ld.lld (`LLVM ERROR: cannot debug circular reference to unnamed type`); use `-fno-omit-frame-pointer` only and let `DNTOOLS_BUILD_PDB` add `-g -gcodeview` everywhere.
-- Build only the app (skips the unused `imgui2` sample and `libdeflate-gzip` side targets): `ninja -C build-release dntools`.
+- **Static + LTO + strip are automatic** (`CMakeLists.txt`): Release compiles/links every target with `-flto=full`; `dntools`/`dntools_cli` link with `-static -static-libgcc -static-libstdc++` (libc++/libc++abi/libunwind/compiler-rt and ImGui/ImWindow/zlib-turbo are all inside the exe; only Windows system DLLs remain imports) and run `llvm-strip -s` as a POST_BUILD step (`CMAKE_STRIP` = `J:/clang/bin/llvm-strip.exe`). No extra configure flags are needed.
+- **PDB symbols are automatic** (`DNTOOLS_BUILD_PDB=ON` by default): app sources **and** the linked static libraries (`ImWindow`, `imgui`, `zlibstatic`) compile with `-g -gcodeview` and ld.lld links with `-Wl,--pdb=<build>/dntools.pdb` / `dntools-cli.pdb`, producing `dntools.pdb` and `dntools-cli.pdb` next to the executables (~21.8 MB, CodeView modules/publics/procedures + source files for app, ImWindow, ImGui and zlib-turbo). The PE debug directory/RSDS record survives `llvm-strip -s` and points at the PDB, so DbgHelp/Tracy sampling/WinDbg can resolve function names; use `-DDNTOOLS_BUILD_PDB=OFF` for a symbol-less release build. **Do not pass plain `-g` in `CMAKE_CXX_FLAGS`/`CMAKE_C_FLAGS` on MinGW**: plain `-g` emits DWARF, and mixing DWARF objects with CodeView/PDB in an LTO link crashes ld.lld (`LLVM ERROR: cannot debug circular reference to unnamed type`); use `-fno-omit-frame-pointer` only and let `DNTOOLS_BUILD_PDB` add `-g -gcodeview` everywhere.
+- Build only the app (skips the unused `imgui2` sample and `zlib_test` side targets): `ninja -C build-release dntools`.
 - Debug build (separate tree, enables the D3D11 debug layer in ImWindow): configure with `-B build-debug -DCMAKE_BUILD_TYPE=Debug`.
 - Stale cache / toolchain moved: delete the build directory (`Remove-Item -Recurse -Force build-release`) or pass `--fresh` to configure.
 - `compile_commands.json` is generated at `build-release/compile_commands.json` (`CMAKE_EXPORT_COMPILE_COMMANDS ON`).
@@ -82,14 +82,14 @@ directly as shown above instead of calling `build.bat`.
 ## Output paths
 | Path | What |
 |---|---|
-| `build-release\dntools.exe` | Main application, **Windows GUI subsystem** (PE subsystem 2, ~3.72 MB without Tracy / ~3.85 MB with Tracy; statically linked with full LTO and post-build `llvm-strip -s`: libc++/libunwind/ImWindow/ImGui/libdeflate are embedded, only Windows system DLLs are imported; application icon embedded from `resources/app.rc` + `resources/app.ico`, extracted from the Dragon Nest launcher). Launching it from Explorer/desktop/shortcut opens only the DNTool window — no console window. With CLI arguments it attaches to the parent console (`AttachConsole`) or binds inherited redirected stdout/stderr handles, so `dntools.exe ls …` still prints from `cmd.exe` and `Start-Process -RedirectStandardOutput`. |
-| `build-release\dntools.pdb`, `build-release\dntools-cli.pdb` | CodeView PDB symbol files generated by default (`DNTOOLS_BUILD_PDB=ON`, ~21.8 MB) next to the executables, including symbols for app sources plus ImWindow/ImGui/libdeflate. Built with clang `-g -gcodeview` + `ld.lld -Wl,--pdb=...`; the PE debug directory (RSDS record pointing at the PDB) survives the post-build `llvm-strip -s`. Disable with `-DDNTOOLS_BUILD_PDB=OFF`. |
+| `build-release\dntools.exe` | Main application, **Windows GUI subsystem** (PE subsystem 2, ~3.72 MB without Tracy / ~3.85 MB with Tracy; statically linked with full LTO and post-build `llvm-strip -s`: libc++/libunwind/ImWindow/ImGui/zlib-turbo are embedded, only Windows system DLLs are imported; application icon embedded from `resources/app.rc` + `resources/app.ico`, extracted from the Dragon Nest launcher). Launching it from Explorer/desktop/shortcut opens only the DNTool window — no console window. With CLI arguments it attaches to the parent console (`AttachConsole`) or binds inherited redirected stdout/stderr handles, so `dntools.exe ls …` still prints from `cmd.exe` and `Start-Process -RedirectStandardOutput`. |
+| `build-release\dntools.pdb`, `build-release\dntools-cli.pdb` | CodeView PDB symbol files generated by default (`DNTOOLS_BUILD_PDB=ON`, ~21.8 MB) next to the executables, including symbols for app sources plus ImWindow/ImGui/zlib-turbo. Built with clang `-g -gcodeview` + `ld.lld -Wl,--pdb=...`; the PE debug directory (RSDS record pointing at the PDB) survives the post-build `llvm-strip -s`. Disable with `-DDNTOOLS_BUILD_PDB=OFF`. |
 | `build-release\dntools-cli.exe` | Console-subsystem twin (PE subsystem 3, ~3.50 MB, same static/LTO/strip/icon settings) built from the same `DNTOOLS_SOURCES` (`OUTPUT_NAME dntools-cli`). Use it for PowerShell pipelines/scripts/automation that capture output (PowerShell does not capture a GUI-subsystem exe's stdout with `&`). |
 | `resources\app.rc`, `resources\app.ico` | Application icon resource (id 1, 48/32/16 px, from the Dragon Nest launcher) compiled into both exes on every build |
 | `build-release\lib\ImWindow\libImWindow.a` | ImWindow static library |
 | `build-release\lib\ImWindow\Externals\imgui\libimgui.a` | Dear ImGui 1.91.9 static library |
-| `build-release\lib\libdeflate\libdeflate.a` | libdeflate static library linked into `dntools.exe` (no `libdeflate.dll` needed at runtime) |
-| `build-release\lib\libdeflate\libdeflate.dll`, `libdeflate-gzip.exe`, `build-release\lib\ImWindow\Externals\imgui\imgui2.exe` | Side products of the vendored subprojects; not used by `dntools.exe` |
+| `build-release\lib\zlib-turbo\libzs.a` | zlib-turbo static library linked into `dntools.exe` (no `zlib.dll` needed at runtime) |
+| `build-release\lib\ImWindow\Externals\imgui\imgui2.exe` | Side product of the vendored ImGui subproject; not used by `dntools.exe` |
 | `build-release\compile_commands.json` | Compilation database |
 | `test\*_test.cpp` (+ `persist_test.cpp`, `log_wrap_test.cpp`, `ui_smoke.cpp`, `ui_smoke.bat`, `ui_syntax_check.bat`) | Standalone test **sources** (sources only in the clean tree; compiled `test\*.exe` outputs removed in cleanup and git-ignored). Registered as CTest targets (`cmake/dntools_tests.cmake`) and also buildable with the direct `clang++` commands in each test header / the test table below. `persist_test` builds into `J:\Temp\opencode\...`. |
 
@@ -175,7 +175,7 @@ cmd /c ".\build-release\dntools.exe help x > J:\Temp\opencode\cli_out.txt 2>&1"
 | `help` | Prints the command list (`help x` also works — extra args are ignored). |
 | `ls file...` | Prints the effective file list of each PAK: paths, count (`Read N files`). `Resource00.pak` → 27,640 files. |
 | `find [-r] string file` | Finds paths whose file name matches a case-sensitive substring (or ECMAScript regex with `-r`). |
-| `dump [-f pattern] [-r] src... dest` | Extracts non-tombstone entries into `dest\<fullPath>` (auto-decrypts EwAF256, inflates with libdeflate). `-f` filters entries (substring, or regex with `-r`); a `src` ending in `/*` or `\*` expands to the `.pak` files in that directory. |
+| `dump [-f pattern] [-r] src... dest` | Extracts non-tombstone entries into `dest\<fullPath>` (auto-decrypts EwAF256, inflates with zlib-turbo). `-f` filters entries (substring, or regex with `-r`); a `src` ending in `/*` or `\*` expands to the `.pak` files in that directory. |
 | `pack [-l 0..12] [-e] folder output.pak` | Recursively packs a folder; the selected folder's **parent** is the PAK root (folder name preserved); level default 12; `-e` wraps entries in EwAF256 (key `0x9BA1A303`). |
 | `repack [-l 0..12] [-e] src... output.pak` | Decrypts + recompresses; `-e` re-encrypts; duplicates first-wins; `src` may be `.pak` files or directories of `.pak` files. |
 | `strip-enc src... output.pak` | Alias for repack without encryption at level 12. |
@@ -196,7 +196,7 @@ J:\cmake\bin\ctest.exe --test-dir build-release -R "etworld_test|log_wrap_test|d
 
 37 CTest entries (19 tests + 18 build fixtures): `dds_test`, `image_formats_test`, `persist_test_core`, `log_wrap_test`, `ui_smoke`, `ui_syntax_check`, `persist_test_imw`, `pak_core_test`, `mesh_test`, `act_test`, `effect_test`, `mesh_renderer_test`, `fx_test`, `audio_test`, `shader_pack_test`, `ui_layout_test`, `etworld_test`, `prop_table_test`, `stage_ini_test`. Client-data tests are registered only when `L:\DragonNest\Resource00.pak` (or `DN_PAK_DIR`) exists; `dnt_core_test` has a CMake target (`cmake --build build-release --target dnt_core_test`) but is registered only when its extracted DNT fixture corpus + `uistring.xml` are present. Verified: **37/37 CTest entries passed (~126 s)**; fast subset `dds_test`, `image_formats_test`, `etworld_test`, `ui_layout_test`, `persist_test_core` 12/12.
 
-Tests also live in `test\` as standalone console programs that can be built directly with the `clang++` commands below (run from `J:\dntool`); test sources compile with `-O2 -fno-lto` and share `libdeflate_static`.
+Tests also live in `test\` as standalone console programs that can be built directly with the `clang++` commands below (run from `J:\dntool`); test sources compile with `-O2 -fno-lto` and share `zlibstatic`.
 
 | Test | Source → exe | Command | Verified result |
 |---|---|---|---|
@@ -224,11 +224,11 @@ Build commands (from the test file headers; PowerShell `^` is cmd syntax — run
 
 ```bat
 rem pak_core_test.exe
-clang++ -std=c++20 -O2 -I "J:\dntool\lib\libdeflate" -I "J:\dntool\src" ^
+clang++ -std=c++20 -O2 -I "J:\dntool\lib\zlib-turbo" -I "J:\dntool\src" ^
   "J:\dntool\test\pak_core_test.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
   "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\pak_writer.cpp" ^
   "J:\dntool\src\pak\pak_repacker.cpp" "J:\dntool\src\pak\pak_tool.cpp" "J:\dntool\src\pak\shader_pack.cpp" ^
-  "J:\dntool\build-release\lib\libdeflate\libdeflate.a" -o "J:\dntool\test\pak_core_test.exe"
+  "J:\dntool\build-release\lib\zlib-turbo\libzs.a" -o "J:\dntool\test\pak_core_test.exe"
 
 rem dnt_core_test.exe
 clang++ -std=c++20 -O2 -I J:\dntool\src "J:\dntool\test\dnt_core_test.cpp" ^
@@ -239,75 +239,75 @@ rem dds_test.exe
 clang++ -std=c++20 -O2 -I J:\dntool\src "J:\dntool\test\dds_test.cpp" "J:\dntool\src\viewers\dds.cpp" -o "J:\dntool\test\dds_test.exe"
 
 rem mesh_test.exe
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\mesh_test.cpp" "J:\dntool\src\viewers\msh.cpp" "J:\dntool\src\viewers\skn.cpp" ^
   "J:\dntool\src\viewers\ani.cpp" "J:\dntool\src\viewers\skeleton.cpp" "J:\dntool\src\viewers\material.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\mesh_test.exe"
 
 rem act_test.exe
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\act_test.cpp" "J:\dntool\src\viewers\act.cpp" "J:\dntool\src\viewers\act_library.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\act_test.exe"
 
 rem ui_layout_test.exe (all client .ui files + uistring.xml)
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\ui_layout_test.cpp" "J:\dntool\src\viewers\ui_layout.cpp" "J:\dntool\src\dnt\uistring.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\ui_layout_test.exe"
 
 rem etworld_test.exe
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\etworld_test.cpp" "J:\dntool\src\viewers\etworld.cpp" "J:\dntool\src\viewers\etworld_scene.cpp" ^
   "J:\dntool\src\viewers\msh.cpp" "J:\dntool\src\viewers\skn.cpp" "J:\dntool\src\viewers\material.cpp" ^
   "J:\dntool\src\viewers\skeleton.cpp" "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" ^
-  "J:\dntool\src\pak\ewaf256.cpp" "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\ewaf256.cpp" "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\etworld_test.exe"
 
 rem effect_test.exe
-clang++ -std=c++20 -O2 -I "J:\dntool\src" -I "J:\dntool\lib\libdeflate" ^
+clang++ -std=c++20 -O2 -I "J:\dntool\src" -I "J:\dntool\lib\zlib-turbo" ^
   "J:\dntool\test\effect_test.cpp" "J:\dntool\src\viewers\effect.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\effect_test.exe"
 
 rem mesh_renderer_test.exe (DX11)
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate -I J:\dntool\lib\ImWindow ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo -I J:\dntool\lib\ImWindow ^
   "J:\dntool\test\mesh_renderer_test.cpp" "J:\dntool\src\viewers\mesh_renderer.cpp" "J:\dntool\src\viewers\dds.cpp" ^
   "J:\dntool\src\viewers\msh.cpp" "J:\dntool\src\viewers\skn.cpp" "J:\dntool\src\viewers\ani.cpp" ^
   "J:\dntool\src\viewers\skeleton.cpp" "J:\dntool\src\viewers\material.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\shader_pack.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\shader_pack.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -ld3d11 -ldxgi -ld3dcompiler -luuid -o "J:\dntool\test\mesh_renderer_test.exe"
 
 rem fx_test.exe (runtime + DX11 FX render)
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate -I J:\dntool\lib\ImWindow ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo -I J:\dntool\lib\ImWindow ^
   "J:\dntool\test\fx_test.cpp" "J:\dntool\src\viewers\effect_system.cpp" "J:\dntool\src\viewers\effect.cpp" ^
   "J:\dntool\src\viewers\act.cpp" "J:\dntool\src\viewers\act_library.cpp" "J:\dntool\src\viewers\mesh_renderer.cpp" ^
   "J:\dntool\src\viewers\dds.cpp" "J:\dntool\src\viewers\msh.cpp" "J:\dntool\src\viewers\skn.cpp" ^
   "J:\dntool\src\viewers\ani.cpp" "J:\dntool\src\viewers\skeleton.cpp" "J:\dntool\src\viewers\material.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\shader_pack.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\pak\shader_pack.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -ld3d11 -ldxgi -ld3dcompiler -luuid -o "J:\dntool\test\fx_test.exe"
 
 rem audio_test.exe (winmm linked for precise_sleep.cpp timeBeginPeriod)
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\audio_test.cpp" "J:\dntool\src\audio\audio_decode.cpp" "J:\dntool\src\audio\audio_player.cpp" ^
   "J:\dntool\src\audio\act_audio.cpp" "J:\dntool\src\viewers\act.cpp" "J:\dntool\src\viewers\act_library.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
   "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\src\ui\precise_sleep.cpp" ^
-  "J:\dntool\build-release\lib\libdeflate\libdeflate.a" -lwinmm ^
+  "J:\dntool\build-release\lib\zlib-turbo\libzs.a" -lwinmm ^
   -o "J:\dntool\test\audio_test.exe"
 
 rem shader_pack_test.exe
-clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\libdeflate ^
+clang++ -std=c++20 -O2 -I J:\dntool\src -I J:\dntool\lib\zlib-turbo ^
   "J:\dntool\test\shader_pack_test.cpp" "J:\dntool\src\pak\shader_pack.cpp" ^
   "J:\dntool\src\pak\pak_io.cpp" "J:\dntool\src\pak\aes256.cpp" "J:\dntool\src\pak\ewaf256.cpp" ^
-  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\libdeflate\libdeflate.a" ^
+  "J:\dntool\src\pak\zlib_codec.cpp" "J:\dntool\build-release\lib\zlib-turbo\libzs.a" ^
   -o "J:\dntool\test\shader_pack_test.exe"
 
 rem persist_test.exe (core, no ImWindow) / persist_test_imw.exe (real ImwWindowManagerDX11 integration)
@@ -339,9 +339,9 @@ Root `CMakeLists.txt` (`project(dntools)`, C++20 / C11, `CMAKE_EXPORT_COMPILE_CO
   - Viewers: `src/viewers/dds.cpp`, `act.cpp`, `act_library.cpp`, `effect.cpp`, `effect_system.cpp`, `msh.cpp`, `skn.cpp`, `ani.cpp`, `skeleton.cpp`, `material.cpp`, `mesh_renderer.cpp`
   - Audio: `src/audio/audio_decode.cpp`, `src/audio/audio_player.cpp`, `src/audio/act_audio.cpp` (vendored `src/audio/vendor/stb_vorbis.c` and `vendor/minimp3.h` are `#include`d by `audio_decode.cpp` - do **not** add them as CMake sources; `winmm` is linked for `precise_sleep.cpp` and waveOut is still loaded via `LoadLibrary`)
 - `add_subdirectory(lib/ImWindow)` → `ImWindow` static lib (which adds `Externals/imgui` → `imgui` static lib, plus the DX11/EasyWindow layers).
-- `add_subdirectory(lib/libdeflate)` → `libdeflate_static`, `libdeflate_shared` (DLL), `libdeflate-gzip`.
-- Include directories: `lib/ImWindow`, `lib/libdeflate`, `${CMAKE_SOURCE_DIR}/src` (source includes are `"pak/..."`, `"dnt/..."`, `"ui/..."`, `"viewers/..."`, `"ImWindow/..."`).
-- Link libraries: `ImWindow`, `d3d11`, `dxgi`, `dcomp`, `winmm`, `d3dcompiler`, `libdeflate_static`, `ole32` (`dcomp` is now loaded dynamically via `LoadLibraryW`/`GetProcAddress`; `dxgi.dll` factory creation is likewise dynamic, so the final executable has **no static `dxgi.dll`/`dcomp.dll` imports** and falls back to a legacy BitBlt swap chain on older Windows; `winmm` = `timeGetDevCaps`/`timeBeginPeriod` for `precise_sleep.cpp`). All project `Sleep` calls are replaced directly with `dntui::precise_sleep` (no linker wrap needed). `DwmFlush` is resolved dynamically from `dwmapi.dll` at runtime (no import-table dependency).
+- `add_subdirectory(lib/zlib-turbo)` → `zlibstatic` (static-only via `ZLIB_BUILD_SHARED=OFF`, `ZLIB_BUILD_TESTING=OFF`, `ZLIB_INSTALL=OFF`).
+- Include directories: `lib/ImWindow`, `lib/zlib-turbo`, `${CMAKE_SOURCE_DIR}/src` (source includes are `"pak/..."`, `"dnt/..."`, `"ui/..."`, `"viewers/..."`, `"ImWindow/..."`).
+- Link libraries: `ImWindow`, `d3d11`, `dxgi`, `dcomp`, `winmm`, `d3dcompiler`, `zlibstatic`, `ole32` (`dcomp` is now loaded dynamically via `LoadLibraryW`/`GetProcAddress`; `dxgi.dll` factory creation is likewise dynamic, so the final executable has **no static `dxgi.dll`/`dcomp.dll` imports** and falls back to a legacy BitBlt swap chain on older Windows; `winmm` = `timeGetDevCaps`/`timeBeginPeriod` for `precise_sleep.cpp`). All project `Sleep` calls are replaced directly with `dntui::precise_sleep` (no linker wrap needed). `DwmFlush` is resolved dynamically from `dwmapi.dll` at runtime (no import-table dependency).
 
 **To add a source file:** add its path to `DNTOOLS_SOURCES` and rebuild (Ninja re-configures automatically; both executables get it). Headers are not required in the list.
 **To add an include directory:** add it to the `foreach(target dntools dntools_cli)` loop's `target_include_directories(... PRIVATE ${CMAKE_SOURCE_DIR}/src/<module>)`.
@@ -349,12 +349,11 @@ Root `CMakeLists.txt` (`project(dntools)`, C++20 / C11, `CMAKE_EXPORT_COMPILE_CO
 **Recommended when adding tests to CMake:** move non-`main` sources into `add_library(dnt_core STATIC ...)` linked by both `dntools` targets and the `*_test` executables; test exes then land in `build-release\*.exe`. Never compile `src/main.cpp` into test binaries. Use `test\*.bat` / `test\*.cpp` as the reference commands until then.
 **Cleanup (2026-12-27):** the unused legacy prototypes (`src/pak/pak_struct.hpp`, `pak_read.cpp`, `pak_write.cpp`, `src/util/*`, `src/dir.*`, `src/sample.h`, `src/util.hpp`), compiled `test\*.exe` outputs and the unused `test\00Resource.pak` fixture copies (`test/we`, `test/ww`) were removed. `test\` now holds sources only (rebuild with the commands in the test headers / below); `.gitignore` ignores `build-release/` and `*.exe`.
 
-## libdeflate link note
-- Link the **static** target `libdeflate_static` (as `CMakeLists.txt` does). Include `<libdeflate.h>` (directory `lib/libdeflate` is on the include path). `src/pak/zlib_codec.*` wraps it (levels 0–12, default 12).
-- The subproject also builds `libdeflate.dll` / `libdeflate-gzip.exe`; they are not used by `dntools.exe` and can be disabled with
-  `-DLIBDEFLATE_BUILD_SHARED_LIB=OFF -DLIBDEFLATE_BUILD_GZIP=OFF` at configure time if a leaner build is wanted.
-- libdeflate objects (`libdeflate_compressor*`, `libdeflate_decompressor*`) are **not thread-safe** — create one per call or per thread (`pak::zlib::Compressor` is RAII).
-- Because libdeflate is linked statically, `dntools.exe` has no runtime DLL dependency on libdeflate (copy the exe alone to an empty folder and it runs).
+## zlib-turbo link note
+- Link the **static** target `zlibstatic` (as `CMakeLists.txt` does). Include `<zlib.h>` (directory `lib/zlib-turbo` is on the include path). `src/pak/zlib_codec.*` wraps it (levels 0–12, default 12).
+- zlib-turbo keeps zlib 1.4 API/ABI and levels 0–9 byte-identical to zlib; levels 10–12 are its own extended match finder (smaller output, different bytes than libdeflate level 12). `ZLIB_TURBO_SIMD=OFF` by default (AVX2/PCLMULQDQ without runtime dispatch); `ZLIB_TURBO_THREADS` enables opt-in `deflateSetThreads()`.
+- `z_stream` objects are **not thread-safe** — create one per call or per thread (`pak::zlib::Compressor` is RAII; `pak::zlib::decompress` uses a `thread_local` inflater).
+- Because zlib-turbo is linked statically, `dntools.exe` has no runtime DLL dependency on zlib-turbo (copy the exe alone to an empty folder and it runs).
 
 ## ImGui / ImWindow application notes
 - `main()` constructs `ImWindow::ImwWindowManagerDX11 mgr(true)` (the `true` enables the custom-drawn frame/title bar), calls `mgr.Init()`, then hands over to `app::runApp(mgr, paks, openFile, animName)`.

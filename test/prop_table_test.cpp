@@ -1,9 +1,9 @@
 // prop_table_test.cpp - standalone checks for src/viewers/prop_table.cpp.
 // Build (from J:\dntool):
-//   clang++ -std=c++20 -O2 -I src -I lib/libdeflate test/prop_table_test.cpp
+//   clang++ -std=c++20 -O2 -I src -I lib/zlib-turbo -I build-release/lib/zlib-turbo test/prop_table_test.cpp
 //     src/viewers/prop_table.cpp src/dnt/dnt_table.cpp src/pak/pak_io.cpp
 //     src/pak/aes256.cpp src/pak/ewaf256.cpp src/pak/zlib_codec.cpp
-//     build-release/lib/libdeflate/libdeflate.a -o test/prop_table_test.exe
+//     build-release/lib/zlib-turbo/libzs.a -o test/prop_table_test.exe
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
