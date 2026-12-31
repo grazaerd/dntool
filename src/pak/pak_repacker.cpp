@@ -183,7 +183,7 @@ unsigned suggestRepackWorkers() {
 }
 
 Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesystem::path& outputPak, int level,
-             bool encrypt, std::uint32_t keyId) {
+             bool encrypt, std::uint32_t keyId, unsigned workers) {
     for (const auto& input : inputs) {
         if (sameFilePath(input, outputPak)) {
             throw PakError("Output PAK must differ from the input PAK: " + pathToUtf8(outputPak));
@@ -191,7 +191,8 @@ Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesy
     }
 
     const int lvl = zlib::clampLevel(level);
-    const unsigned workers = suggestRepackWorkers();
+    if (workers == 0) workers = suggestRepackWorkers();
+    else workers = std::max(1u, workers);
     const std::uint64_t avail = availablePhysicalBytes();
     const std::uint64_t batchCap = avail
         ? std::clamp<std::uint64_t>(avail * 25u / 100u, kMinBatchBytes, kMaxBatchBytes)
@@ -265,6 +266,30 @@ Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesy
             auto pakPtr = std::make_shared<PakFile>(PakFile::open(input));
             openPaks.push_back(pakPtr);
             const PakFile& pak = *pakPtr;
+            if (workers == 1) {
+                // Single-threaded streaming path: only one entry's payload + blob in memory at a time.
+                zlib::Compressor comp(lvl);
+                std::vector<std::uint8_t> payload, z;
+                for (const Entry& e : pak.entries()) {
+                    const std::string pakPath = normalizePakPath(e.fullPath);
+                    if (!seen.insert(pakPath).second) continue;
+                    const bool wasEncrypted = pak.isEncrypted(e);
+                    pak.readSubfile(e, payload);
+                    z.clear();
+                    comp.compress(payload.data(), payload.size(), z);
+                    if (encrypt) {
+                        auto enc = ewaf::encrypt(z.data(), z.size(), keyId);
+                        writer.addPrepared(enc.data(), enc.size(), pakPath, static_cast<std::uint32_t>(payload.size()));
+                        ++stats.encryptedOutput;
+                    } else {
+                        writer.addPrepared(z.data(), z.size(), pakPath, static_cast<std::uint32_t>(payload.size()));
+                    }
+                    ++stats.files;
+                    stats.decompressedBytes += payload.size();
+                    if (wasEncrypted) ++stats.encryptedStripped;
+                }
+                continue;
+            }
             for (const Entry& e : pak.entries()) {
                 // \foo\bar and foo/bar normalize to the same key; first occurrence wins.
                 const std::string pakPath = normalizePakPath(e.fullPath);

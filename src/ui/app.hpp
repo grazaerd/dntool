@@ -439,6 +439,7 @@ private:
     char m_repackOutput[1024] = {};
     int m_repackLevel = 12;
     bool m_repackEncrypt = false;
+    bool m_repackMultiThread = false; // persisted; default OFF = single-threaded repack
     std::shared_ptr<JobState> m_jobState;
     std::thread m_jobThread;
     std::string m_jobLastMessage;

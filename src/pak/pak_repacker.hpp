@@ -40,8 +40,10 @@ unsigned suggestRepackWorkers();
 // bounded-memory batches, preserving exact entry order and disk offsets. Duplicate paths across (or within) inputs are
 // resolved first-wins: the first occurrence is kept. `outputPak` must not be one of the inputs.
 // encrypt == false strips all EwAF256 wrapping; encrypt == true re-encrypts with `keyId`.
+// `workers`: 0 = auto (suggestRepackWorkers, CPU + available RAM), 1 = single-threaded (lowest RAM).
 Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesystem::path& outputPak,
-             int level = zlib::DEFAULT_LEVEL, bool encrypt = false, std::uint32_t keyId = ewaf::DEFAULT_KEY_ID);
+             int level = zlib::DEFAULT_LEVEL, bool encrypt = false, std::uint32_t keyId = ewaf::DEFAULT_KEY_ID,
+             unsigned workers = 0);
 
 // repack(inputs, outputPak, 12, false): removes EwAF256 encryption and recompresses at level 12.
 Stats stripEncryption(const std::vector<std::filesystem::path>& inputs, const std::filesystem::path& outputPak);

@@ -3950,6 +3950,7 @@ void DntApp::startRepackJob() {
     const std::string outDirUtf8 = m_repackOutput;
     const int level = m_repackLevel;
     const bool encrypt = m_repackEncrypt;
+    const unsigned workers = m_repackMultiThread ? 0u : 1u; // 0 = CPU+RAM auto, 1 = single-threaded
     if (inputs.empty() || outDirUtf8.empty()) {
         m_jobLastMessage = "Add input .pak(s) and an output folder first";
         return;
@@ -3960,9 +3961,9 @@ void DntApp::startRepackJob() {
     m_jobState = st;
     m_jobLastMessage = "Repacking...";
     dntui::app_log().info("Repack: %zu input(s) -> '%s' (keep filenames, level %d, encrypt %s, %u worker(s), CPU %u)",
-                          inputs.size(), outDirUtf8.c_str(), level, encrypt ? "yes" : "no", pak::suggestRepackWorkers(),
-                          std::max(1u, std::thread::hardware_concurrency()));
-    m_jobThread = std::thread([st, inputs, outDirUtf8, level, encrypt]() {
+                          inputs.size(), outDirUtf8.c_str(), level, encrypt ? "yes" : "no",
+                          workers ? pak::suggestRepackWorkers() : 1u, std::max(1u, std::thread::hardware_concurrency()));
+    m_jobThread = std::thread([st, inputs, outDirUtf8, level, encrypt, workers]() {
         const auto t0 = std::chrono::steady_clock::now();
         try {
             const std::filesystem::path outDir = pak::utf8ToPath(outDirUtf8);
@@ -3976,7 +3977,7 @@ void DntApp::startRepackJob() {
                 const std::filesystem::path out = outDir / in.filename();
                 dntui::app_log().info("Repack [%zu/%zu]: %s -> %s", done + 1, resolved.size(),
                                       pak::pathToUtf8(in).c_str(), pak::pathToUtf8(out).c_str());
-                const pak::Stats s = pak::repack({in}, out, level, encrypt);
+                const pak::Stats s = pak::repack({in}, out, level, encrypt, pak::ewaf::DEFAULT_KEY_ID, workers);
                 total.files += s.files;
                 total.encryptedStripped += s.encryptedStripped;
                 total.encryptedOutput += s.encryptedOutput;
@@ -4851,6 +4852,13 @@ void DntApp::drawRepackDialog() {
         }
         ImGui::TextDisabled("Each input keeps its name: Resource01.pak -> <folder>\\Resource01.pak (no combined PAK)");
         ImGui::SliderInt("Compression level", &m_repackLevel, 0, 12);
+        ImGui::Checkbox("Multi-threaded (uses all available CPU)", &m_repackMultiThread);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("WARNING: auto-selects CPU+memory-aware worker count (up to 16 threads) to speed up repacking.\n"
+                              "This will push CPU usage to 100%% and increases RAM usage (roughly 25 MB per worker + batch buffers).\n"
+                              "Off (default) = single-threaded streaming with minimal memory.\n"
+                              "Setting is saved automatically.");
+        }
         ImGui::Checkbox("Encrypt with EwAF256 (unchecked = strip encryption)", &m_repackEncrypt);
         const bool running = jobRunning();
         ImGui::BeginDisabled(running);
@@ -4913,6 +4921,7 @@ void DntApp::applyPersisted(const dntui::PersistedState& st) {
     m_autoFitAll = st.auto_fit_all;
     m_rowHeight = std::clamp(st.row_height, dntui::kMinRowHeight, dntui::kMaxRowHeight);
     m_meshGrid = st.mesh_grid;
+    m_repackMultiThread = st.repack_multi_thread;
     dntui::app_log().wrap = st.log_wrap;
 }
 
@@ -4921,6 +4930,7 @@ void DntApp::syncPersisted(dntui::PersistedState& st) const {
     st.auto_fit_all = m_autoFitAll;
     st.row_height = m_rowHeight;
     st.mesh_grid = m_meshGrid;
+    st.repack_multi_thread = m_repackMultiThread;
     st.log_wrap = dntui::app_log().wrap;
 }
 

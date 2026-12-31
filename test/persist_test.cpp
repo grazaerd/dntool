@@ -135,7 +135,8 @@ bool state_equal(const dntui::PersistedState& a, const dntui::PersistedState& b)
     return a.layout_json == b.layout_json && a.win_x == b.win_x && a.win_y == b.win_y && a.win_w == b.win_w && a.win_h == b.win_h &&
            a.win_maximized == b.win_maximized && a.last_paks == b.last_paks && a.last_file == b.last_file &&
            a.connect_ids == b.connect_ids && a.auto_fit_all == b.auto_fit_all && a.row_height == b.row_height &&
-           a.log_wrap == b.log_wrap && a.mesh_grid == b.mesh_grid && a.last_dirs == b.last_dirs && a.version == b.version;
+           a.log_wrap == b.log_wrap && a.mesh_grid == b.mesh_grid && a.repack_multi_thread == b.repack_multi_thread &&
+           a.last_dirs == b.last_dirs && a.version == b.version;
 }
 
 void expect_state_equal(const dntui::PersistedState& actual, const dntui::PersistedState& expected, const char* what, const char* file, int line) {
@@ -186,6 +187,7 @@ dntui::PersistedState sample_state() {
     st.row_height = 31.5f;
     st.log_wrap = false;
     st.mesh_grid = false;
+    st.repack_multi_thread = true;
     return st;
 }
 
@@ -209,6 +211,7 @@ void test_defaults_and_missing_file(const TempDir& tmp) {
     EXPECT(def.connect_ids && def.auto_fit_all);
     EXPECT(def.row_height == 26.0f);
     EXPECT(def.log_wrap && def.mesh_grid);
+    EXPECT(!def.repack_multi_thread);
     EXPECT(def.version == 1);
     EXPECT(!dntui::has_window_rect(def));
 

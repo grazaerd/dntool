@@ -647,6 +647,7 @@ bool map_state_json(const JsonValue& root, PersistedState& out, std::string& err
         if (!read_row_height_field(*viewer, "viewer", "rowHeight", out.row_height, err)) return false;
         if (!read_bool_field(*viewer, "viewer", "logWrap", out.log_wrap, err)) return false;
         if (!read_bool_field(*viewer, "viewer", "meshGrid", out.mesh_grid, err)) return false;
+        if (!read_bool_field(*viewer, "viewer", "repackMultiThread", out.repack_multi_thread, err)) return false;
     }
 
     // Unknown fields (root or nested) are ignored on purpose: forward compatible.
@@ -874,6 +875,8 @@ std::string serialize_state(const PersistedState& st) {
     append_json_bool(out, st.log_wrap);
     out += ",\n    \"meshGrid\": ";
     append_json_bool(out, st.mesh_grid);
+    out += ",\n    \"repackMultiThread\": ";
+    append_json_bool(out, st.repack_multi_thread);
     out += "\n  }\n";
 
     out += "}\n";

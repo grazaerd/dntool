@@ -70,6 +70,7 @@ struct PersistedState {
     float row_height = 26.0f; // DNT grid row height in px
     bool log_wrap = true;     // Logs panel: word wrap
     bool mesh_grid = true;    // mesh viewer: grid overlay
+    bool repack_multi_thread = false; // repack dialog: multi-threaded workers (default off)
 
     // ---- extensions -----------------------------------------------------------------------
     std::vector<std::string> last_dirs; // MRU directories for Open dialogs (UTF-8, newest first; written as files.lastDirs)
