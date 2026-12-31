@@ -31,8 +31,13 @@ struct Stats {
 Stats packFolder(const std::filesystem::path& folder, const std::filesystem::path& outputPak,
                  int level = zlib::DEFAULT_LEVEL, bool encrypt = false, std::uint32_t keyId = ewaf::DEFAULT_KEY_ID);
 
+// Recommended parallel worker count for repack/strip based on CPU logical threads and currently
+// available physical memory (bounded to keep in-flight entry buffers within a safe RAM budget).
+unsigned suggestRepackWorkers();
+
 // Reads one or more PAKs (plain or EwAF256-encrypted), decrypts and decompresses every entry and
-// recompresses it with libdeflate at `level`. Duplicate paths across (or within) inputs are
+// recompresses it with zlib-turbo at `level` using `suggestRepackWorkers()` worker threads and
+// bounded-memory batches, preserving exact entry order and disk offsets. Duplicate paths across (or within) inputs are
 // resolved first-wins: the first occurrence is kept. `outputPak` must not be one of the inputs.
 // encrypt == false strips all EwAF256 wrapping; encrypt == true re-encrypts with `keyId`.
 Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesystem::path& outputPak,

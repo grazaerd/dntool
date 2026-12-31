@@ -118,14 +118,18 @@ void decompress(const std::uint8_t* data, std::size_t len, std::uint8_t* out, st
     zs.avail_out = static_cast<uInt>(outSize);
     const int ret = inflate(&zs, Z_FINISH);
     const std::size_t actual = static_cast<std::size_t>(zs.total_out);
-    inflateReset(&zs);
     if (ret != Z_STREAM_END || actual != outSize) {
+        // Any malformed/short/oversized stream can leave zlib's internal state unusable; drop
+        // and recreate the thread_local inflater on the next call instead of reusing it.
+        inflateEnd(&zs);
+        holder.ready = false;
         if (ret == Z_DATA_ERROR || ret == Z_MEM_ERROR || ret == Z_NEED_DICT || ret == Z_STREAM_ERROR) {
             checkZlib(ret, "inflate");
         }
         throw PakError("inflate failed: decompressed " + std::to_string(actual) + " bytes, expected " +
                        std::to_string(outSize) + " (ret " + std::to_string(ret) + ")");
     }
+    inflateReset(&zs);
 }
 
 std::vector<std::uint8_t> decompress(const std::uint8_t* data, std::size_t len, std::size_t outSize) {

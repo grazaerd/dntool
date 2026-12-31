@@ -177,7 +177,7 @@ cmd /c ".\build-release\dntools.exe help x > J:\Temp\opencode\cli_out.txt 2>&1"
 | `find [-r] string file` | Finds paths whose file name matches a case-sensitive substring (or ECMAScript regex with `-r`). |
 | `dump [-f pattern] [-r] src... dest` | Extracts non-tombstone entries into `dest\<fullPath>` (auto-decrypts EwAF256, inflates with zlib-turbo). `-f` filters entries (substring, or regex with `-r`); a `src` ending in `/*` or `\*` expands to the `.pak` files in that directory. |
 | `pack [-l 0..12] [-e] folder output.pak` | Recursively packs a folder; the selected folder's **parent** is the PAK root (folder name preserved); level default 12; `-e` wraps entries in EwAF256 (key `0x9BA1A303`). |
-| `repack [-l 0..12] [-e] src... output.pak` | Decrypts + recompresses; `-e` re-encrypts; duplicates first-wins; `src` may be `.pak` files or directories of `.pak` files. |
+| `repack [-l 0..12] [-e] src... output.pak` | Decrypts + recompresses (CPU+memory-aware parallel per-PAK workers; `DNTOOL_REPACK_THREADS=N` override); `-e` re-encrypts; duplicates first-wins; `src` may be `.pak` files or directories of `.pak` files. |
 | `strip-enc src... output.pak` | Alias for repack without encryption at level 12. |
 | `shaders file.dat [outDir]` | Inspects/extracts compiled Dragon Nest shader packs: SHD0 (`DnShaders.dat`, DX9 `.fxb`) and SHD1 (`dnshaders2.dat`, DX11 `DXBC`). Without `outDir` prints a summary (format, entry count, DXBC/stage/param counts, exact EOF); with `outDir` extracts `%03d_<safeName>.fxb` (SHD0) or `.bin` + `.dxbc` (SHD1) using the `%03d_<safeName>` naming. |
 

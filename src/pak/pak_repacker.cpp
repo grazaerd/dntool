@@ -1,12 +1,22 @@
 #include "pak_repacker.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #include "pak_core.hpp"
 #include "pak_error.hpp"
@@ -134,6 +144,44 @@ Stats packFolder(const std::filesystem::path& folder, const std::filesystem::pat
     return stats;
 }
 
+namespace {
+
+std::uint64_t availablePhysicalBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) return static_cast<std::uint64_t>(st.ullAvailPhys);
+    return 0;
+#else
+    return 0; // unknown: fall back to CPU-only worker cap
+#endif
+}
+
+// One batch holds decompressed payloads + prepared blobs for its entries. Cap the batch by
+// currently available RAM (and a hard ceiling) so repacking a 425 MB patch never OOMs.
+constexpr std::uint64_t kPerWorkerBudget = 32ull << 20; // measured ~24 MiB/worker at level 12 + batch share
+constexpr std::uint64_t kMinBatchBytes = 8ull << 20;    // 8 MiB
+constexpr std::uint64_t kMaxBatchBytes = 64ull << 20;   // 64 MiB decompressed per batch (saturates workers, bounded heap)
+constexpr std::size_t kMaxBatchEntries = 512;
+
+} // namespace
+
+unsigned suggestRepackWorkers() {
+    // Optional override for diagnostics / memory-constrained hosts.
+    if (const char* env = std::getenv("DNTOOL_REPACK_THREADS")) {
+        const long v = std::strtol(env, nullptr, 10);
+        if (v > 0) return static_cast<unsigned>(std::min<long>(v, 64));
+    }
+    unsigned cpu = std::thread::hardware_concurrency();
+    if (cpu == 0) cpu = 4;
+    cpu = std::min(cpu, 16u);
+    const std::uint64_t avail = availablePhysicalBytes();
+    if (avail == 0) return std::min(cpu, 4u);
+    // Keep at most 40% of available physical memory reserved for worker entry buffers.
+    const std::uint64_t byMemory = std::max<std::uint64_t>(1, (avail * 40u / 100u) / kPerWorkerBudget);
+    return static_cast<unsigned>(std::min<std::uint64_t>(cpu, byMemory));
+}
+
 Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesystem::path& outputPak, int level,
              bool encrypt, std::uint32_t keyId) {
     for (const auto& input : inputs) {
@@ -143,49 +191,99 @@ Stats repack(const std::vector<std::filesystem::path>& inputs, const std::filesy
     }
 
     const int lvl = zlib::clampLevel(level);
+    const unsigned workers = suggestRepackWorkers();
+    const std::uint64_t avail = availablePhysicalBytes();
+    const std::uint64_t batchCap = avail
+        ? std::clamp<std::uint64_t>(avail * 25u / 100u, kMinBatchBytes, kMaxBatchBytes)
+        : kMinBatchBytes;
+
+    struct WorkItem {
+        const PakFile* pak = nullptr;
+        const Entry* entry = nullptr;
+        std::string pakPath;
+        bool wasEncrypted = false;
+    };
+    struct Prepared {
+        std::vector<std::uint8_t> blob;
+        std::uint32_t realSize = 0;
+        bool wasEncrypted = false;
+    };
+
     Stats stats;
     std::unordered_set<std::string> seen;
-    std::vector<std::uint8_t> payload; // reused across entries
+    std::vector<WorkItem> batch;
+    std::uint64_t batchBytes = 0;
+    std::vector<std::shared_ptr<PakFile>> openPaks;
+
+    auto flushBatch = [&](PakWriter& writer) {
+        if (batch.empty()) return;
+        std::vector<Prepared> out(batch.size());
+        std::atomic<std::size_t> next{0};
+        auto worker = [&]() {
+            for (;;) {
+                const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= batch.size()) break;
+                const WorkItem& w = batch[i];
+                std::vector<std::uint8_t> payload;
+                w.pak->readSubfile(*w.entry, payload); // empty buffer for tombstones
+                Prepared& p = out[i];
+                p.realSize = static_cast<std::uint32_t>(payload.size());
+                p.wasEncrypted = w.wasEncrypted;
+                zlib::Compressor comp(lvl);
+                std::vector<std::uint8_t> z = comp.compress(payload.data(), payload.size()); // empty -> valid empty zlib stream
+                p.blob = encrypt ? ewaf::encrypt(z.data(), z.size(), keyId) : std::move(z);
+            }
+        };
+        std::vector<std::thread> pool;
+        if (batch.size() > 1 && workers > 1) {
+            pool.reserve(workers - 1);
+            for (unsigned t = 0; t + 1 < workers; ++t) pool.emplace_back(worker);
+        }
+        worker();
+        for (auto& t : pool) t.join();
+
+        // Sequential write: exact PAK layout, blob order and diskOffsets.
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            Prepared& p = out[i];
+            writer.addPrepared(p.blob.data(), p.blob.size(), batch[i].pakPath, p.realSize);
+            ++stats.files;
+            stats.decompressedBytes += p.realSize;
+            if (encrypt) ++stats.encryptedOutput;
+            if (p.wasEncrypted) ++stats.encryptedStripped;
+        }
+        batch.clear();
+        batchBytes = 0;
+    };
 
     {
         PakWriter writer(outputPak, lvl);
         writer.create();
         for (const auto& input : inputs) {
-            PakFile pak = PakFile::open(input);
             std::error_code ec;
             const auto inputSize = std::filesystem::file_size(input, ec);
-            if (!ec) {
-                stats.inputBytes += inputSize;
-            }
+            if (!ec) stats.inputBytes += inputSize;
+            auto pakPtr = std::make_shared<PakFile>(PakFile::open(input));
+            openPaks.push_back(pakPtr);
+            const PakFile& pak = *pakPtr;
             for (const Entry& e : pak.entries()) {
                 // \foo\bar and foo/bar normalize to the same key; first occurrence wins.
                 const std::string pakPath = normalizePakPath(e.fullPath);
-                if (!seen.insert(pakPath).second) {
-                    continue;
+                if (!seen.insert(pakPath).second) continue;
+                const std::uint64_t sz = e.isTombstone() ? 0 : static_cast<std::uint64_t>(e.decompressedSize);
+                if (!batch.empty() && (batch.size() >= kMaxBatchEntries || batchBytes + sz > batchCap)) {
+                    flushBatch(writer);
                 }
-                const bool wasEncrypted = pak.isEncrypted(e);
-                pak.readSubfile(e, payload); // empty buffer for tombstones
-                if (encrypt) {
-                    writer.addEncrypted(payload.data(), payload.size(), pakPath, keyId);
-                    ++stats.encryptedOutput;
-                } else {
-                    writer.add(payload.data(), payload.size(), pakPath, lvl);
-                }
-                ++stats.files;
-                stats.decompressedBytes += payload.size();
-                if (wasEncrypted) {
-                    ++stats.encryptedStripped;
-                }
+                batch.push_back(WorkItem{&pak, &e, std::move(pakPath), pak.isEncrypted(e)});
+                batchBytes += sz;
             }
+            flushBatch(writer); // do not hold payloads from two PAKs at once
         }
         writer.finish();
     }
 
     std::error_code ec;
     stats.outputBytes = std::filesystem::file_size(outputPak, ec);
-    if (ec) {
-        stats.outputBytes = 0;
-    }
+    if (ec) stats.outputBytes = 0;
     return stats;
 }
 

@@ -3959,8 +3959,9 @@ void DntApp::startRepackJob() {
     st->running.store(true);
     m_jobState = st;
     m_jobLastMessage = "Repacking...";
-    dntui::app_log().info("Repack: %zu input(s) -> '%s' (keep filenames, level %d, encrypt %s)", inputs.size(),
-                          outDirUtf8.c_str(), level, encrypt ? "yes" : "no");
+    dntui::app_log().info("Repack: %zu input(s) -> '%s' (keep filenames, level %d, encrypt %s, %u worker(s), CPU %u)",
+                          inputs.size(), outDirUtf8.c_str(), level, encrypt ? "yes" : "no", pak::suggestRepackWorkers(),
+                          std::max(1u, std::thread::hardware_concurrency()));
     m_jobThread = std::thread([st, inputs, outDirUtf8, level, encrypt]() {
         const auto t0 = std::chrono::steady_clock::now();
         try {

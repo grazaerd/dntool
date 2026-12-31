@@ -43,6 +43,12 @@ public:
     void addFileEncrypted(const std::filesystem::path& file, std::string_view pakPath,
                           std::uint32_t keyId = ewaf::DEFAULT_KEY_ID);
 
+    // Appends an already-compressed (and optionally EwAF256-wrapped) blob verbatim, recording the
+    // original uncompressed size `realSize`. Used by parallel repack workers so compression can
+    // happen off the sequential write path while diskOffset/index order stays exact.
+    void addPrepared(const std::uint8_t* blob, std::size_t blobLen, std::string_view pakPath,
+                     std::uint32_t realSize);
+
     // Writes the real header and the index table and closes the file. When padSparse is true and
     // the data ends before 0x20000000, a single 0x01 byte is written at 0x20000000 (the gap is not
     // marked sparse; use fsutil if needed).

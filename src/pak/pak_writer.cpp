@@ -188,6 +188,14 @@ void PakWriter::addFileEncrypted(const std::filesystem::path& file, std::string_
     addEncrypted(bytes.data(), bytes.size(), pakPath, keyId);
 }
 
+void PakWriter::addPrepared(const std::uint8_t* blob, std::size_t blobLen, std::string_view pakPath,
+                            std::uint32_t realSize) {
+    if (blob == nullptr || blobLen == 0) {
+        throw PakError("PakWriter::addPrepared: empty blob (tombstones are skipped by repack)");
+    }
+    mImpl->writeBlob(blob, blobLen, pakPath, realSize);
+}
+
 void PakWriter::finish(bool padSparse) {
     Impl& d = *mImpl;
     if (!d.created) {
