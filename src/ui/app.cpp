@@ -3947,11 +3947,11 @@ void DntApp::startRepackJob() {
     if (jobRunning()) return;
     if (m_jobThread.joinable()) m_jobThread.join();
     const std::vector<std::string> inputs = m_repackInputs;
-    const std::string out = m_repackOutput;
+    const std::string outDirUtf8 = m_repackOutput;
     const int level = m_repackLevel;
     const bool encrypt = m_repackEncrypt;
-    if (inputs.empty() || out.empty()) {
-        m_jobLastMessage = "Add input .pak(s) and an output .pak path first";
+    if (inputs.empty() || outDirUtf8.empty()) {
+        m_jobLastMessage = "Add input .pak(s) and an output folder first";
         return;
     }
     auto st = std::make_shared<JobState>();
@@ -3959,18 +3959,33 @@ void DntApp::startRepackJob() {
     st->running.store(true);
     m_jobState = st;
     m_jobLastMessage = "Repacking...";
-    dntui::app_log().info("Repack: %zu input(s) -> '%s' (level %d, encrypt %s)", inputs.size(), out.c_str(), level,
-                          encrypt ? "yes" : "no");
-    m_jobThread = std::thread([st, inputs, out, level, encrypt]() {
+    dntui::app_log().info("Repack: %zu input(s) -> '%s' (keep filenames, level %d, encrypt %s)", inputs.size(),
+                          outDirUtf8.c_str(), level, encrypt ? "yes" : "no");
+    m_jobThread = std::thread([st, inputs, outDirUtf8, level, encrypt]() {
         const auto t0 = std::chrono::steady_clock::now();
         try {
+            const std::filesystem::path outDir = pak::utf8ToPath(outDirUtf8);
             std::vector<std::filesystem::path> paths;
             paths.reserve(inputs.size());
             for (const std::string& s : inputs) paths.push_back(pak::utf8ToPath(s));
-            std::vector<std::filesystem::path> resolved = pak::resolveInputs(paths);
-            pak::Stats s = pak::repack(resolved, pak::utf8ToPath(out), level, encrypt);
+            const std::vector<std::filesystem::path> resolved = pak::resolveInputs(paths);
+            pak::Stats total;
+            std::size_t done = 0;
+            for (const std::filesystem::path& in : resolved) {
+                const std::filesystem::path out = outDir / in.filename();
+                dntui::app_log().info("Repack [%zu/%zu]: %s -> %s", done + 1, resolved.size(),
+                                      pak::pathToUtf8(in).c_str(), pak::pathToUtf8(out).c_str());
+                const pak::Stats s = pak::repack({in}, out, level, encrypt);
+                total.files += s.files;
+                total.encryptedStripped += s.encryptedStripped;
+                total.encryptedOutput += s.encryptedOutput;
+                total.inputBytes += s.inputBytes;
+                total.outputBytes += s.outputBytes;
+                total.decompressedBytes += s.decompressedBytes;
+                ++done;
+            }
             const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-            std::string msg = s.toString() + " (" + std::to_string(ms) + " ms)";
+            std::string msg = total.toString() + " (" + std::to_string(done) + " PAKs, " + std::to_string(ms) + " ms)";
             {
                 std::lock_guard<std::mutex> lk(st->mutex);
                 st->summary = msg;
@@ -4827,18 +4842,18 @@ void DntApp::drawRepackDialog() {
         }
         ImGui::EndChild();
         ImGui::SetNextItemWidth(520.0f);
-        ImGui::InputText("Output .pak", m_repackOutput, sizeof(m_repackOutput));
+        ImGui::InputText("Output folder", m_repackOutput, sizeof(m_repackOutput));
         ImGui::SameLine();
         if (ImGui::Button("Browse...")) {
-            std::string p = dntui::save_file_dialog(dntui::active_window(), L"Save PAK as",
-                                                    {{L"Dragon Nest PAK (*.pak)", L"*.pak"}}, L"pak");
+            std::string p = dntui::open_folder_dialog(dntui::active_window(), L"Select output folder for repacked PAKs");
             if (!p.empty()) std::snprintf(m_repackOutput, sizeof(m_repackOutput), "%s", p.c_str());
         }
+        ImGui::TextDisabled("Each input keeps its name: Resource01.pak -> <folder>\\Resource01.pak (no combined PAK)");
         ImGui::SliderInt("Compression level", &m_repackLevel, 0, 12);
         ImGui::Checkbox("Encrypt with EwAF256 (unchecked = strip encryption)", &m_repackEncrypt);
         const bool running = jobRunning();
         ImGui::BeginDisabled(running);
-        if (ImGui::Button("Repack")) startRepackJob();
+        if (ImGui::Button("Repack / Strip")) startRepackJob();
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(running);
